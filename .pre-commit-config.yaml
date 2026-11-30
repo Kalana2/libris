@@ -2,8 +2,14 @@ repos:
   - repo: local
     hooks:
       - id: cargo-fmt
-        name: cargo fmt
-        entry: cargo fmt --all
+        name: cargo fmt (auto-format)
+        entry: sh -c 'cargo fmt --all && git add -u'
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-fmt-check
+        name: cargo fmt --check
+        entry: cargo fmt --all -- --check
         language: system
         types: [rust]
         pass_filenames: false
