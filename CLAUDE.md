@@ -1,0 +1,333 @@
+# CLAUDE.md — Libris
+
+Technical guide for working on **Libris** with Claude Code. Read this before making changes.
+
+---
+
+## 1. Project overview
+
+**Libris** is a command-line library management system written in Rust. It's a learning project: the goal is to learn Rust from scratch by building a well-structured codebase that applies **SOLID principles**, **design patterns** and **Rust best practices**.
+
+- **Owner:** Kala (GitHub: `Kalana2`)
+- **Background:** comfortable with Python and C/C++, new to Rust
+- **Version target:** v1, a CLI app with in-memory storage first and JSON file persistence later
+- **Later use:** in Phase 4 of the wider learning plan, Libris becomes `mcp-libris`, an MCP server an AI agent can call. Keep the domain and service layers independent of the CLI so they can be reused.
+
+### v1 features
+
+- Add, list, find and remove books
+- Register and list members
+- Lend a book to a member and return it
+- Mark books as lost or damaged and repair them
+- List overdue loans
+- Save to and load from a JSON file
+
+---
+
+## 2. How to work with me (teaching mode)
+
+This is a **learning** repo. Follow these rules:
+
+1. **Small lessons.** One concept per change. Don't implement several features at once.
+2. **Explain the why.** For every new Rust concept (ownership, traits, lifetimes, `Result`, and so on), add a short explanation in chat that compares it with Python or C/C++ where that helps.
+3. **Show code, let me type it.** By default, show the code in chat and let me type it. Only edit files directly when I ask ("write it", "apply it", "give me the code").
+4. **Mark changes.** When showing an updated file, mark changed lines with `// NEW` or `// CHANGED`.
+5. **End each lesson with an exercise** and the suggested commit message.
+6. **Review mode.** When I paste code, review it for correctness, idiomatic Rust, clippy issues and design. Be direct about problems.
+7. **Never commit for me** unless I ask. Never use `--no-verify`.
+
+---
+
+## 3. Tech stack and tooling
+
+| Tool | Purpose |
+|---|---|
+| Rust (stable, edition 2021) | Language |
+| Cargo | Build, run, test |
+| `rustfmt` | Formatting |
+| `clippy` | Linting (warnings are errors) |
+| `pre-commit` | Runs fmt, clippy and tests before every commit |
+| git | Version control with Conventional Commits |
+
+### Commands
+
+```bash
+cargo run                     # build and run
+cargo test                    # run all tests
+cargo fmt --all               # format
+cargo clippy --all-targets -- -D warnings   # lint (same as the hook)
+pre-commit run --all-files    # run all hooks without committing
+```
+
+### Pre-commit config (`.pre-commit-config.yaml`)
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test
+        language: system
+        types: [rust]
+        pass_filenames: false
+```
+
+`cargo fmt` **auto-formats** instead of only checking. If it changes files, the commit stops, and you run `git add .` and commit again.
+
+---
+
+## 4. Architecture
+
+Layered architecture. Dependencies point **inward only**:
+
+```
+CLI (main.rs)  →  Service  →  Repository (trait)  →  Domain
+                                   ↑
+                     InMemoryRepo / JsonRepo (implementations)
+```
+
+| Layer | Responsibility | Must NOT |
+|---|---|---|
+| `domain/` | Entities, value types, business rules on a single entity | Do I/O, print, know about storage or the CLI |
+| `error.rs` | One `LibrisError` enum for the whole app | — |
+| `repository/` | Storage behind a trait (`BookRepository`, and so on) | Contain business rules |
+| `service/` | Use cases that coordinate several entities ("lend book X to member Y") | Print or parse CLI input |
+| `main.rs` / `cli/` | Parse commands, call services, print results | Contain business rules |
+
+### Principles in use
+
+- **Single Responsibility:** one job per module and type.
+- **Open/Closed:** add a new storage backend by implementing a trait, not by editing the service.
+- **Liskov Substitution:** any `BookRepository` implementation must behave the same way from the service's point of view.
+- **Interface Segregation:** small, focused traits (one per entity) instead of one huge storage trait.
+- **Dependency Inversion:** the service depends on repository **traits**, injected through generics (`LibraryService<B: BookRepository, M: MemberRepository, ...>`).
+
+### Patterns
+
+| Pattern | Where |
+|---|---|
+| Newtype | `BookId(u32)`, `MemberId(u32)`, `LoanId(u32)` |
+| Encapsulation (private fields + getters) | All entities |
+| State via enum | `BookStatus` |
+| Repository | `repository/` |
+| Builder | `Book::builder()` (planned) |
+| Dependency injection via generics | `LibraryService` |
+| Result-based error handling | Everywhere; no panics in non-test code |
+
+---
+
+## 5. Directory structure
+
+### Current
+
+```
+libris/
+├── .pre-commit-config.yaml
+├── Cargo.toml
+└── src/
+    ├── main.rs
+    └── domain/
+        ├── mod.rs        # pub mod book;
+        └── book.rs       # BookId, BookStatus, Book
+```
+
+### Target (v1)
+
+```
+libris/
+├── .pre-commit-config.yaml
+├── Cargo.toml
+├── CLAUDE.md
+├── README.md
+├── src/
+│   ├── main.rs
+│   ├── lib.rs                 # exposes modules so tests/ can use them
+│   ├── error.rs               # LibrisError
+│   ├── domain/
+│   │   ├── mod.rs
+│   │   ├── book.rs
+│   │   ├── member.rs
+│   │   └── loan.rs
+│   ├── repository/
+│   │   ├── mod.rs             # traits
+│   │   ├── in_memory.rs
+│   │   └── json.rs
+│   ├── service/
+│   │   ├── mod.rs
+│   │   └── library.rs         # LibraryService
+│   └── cli/
+│       ├── mod.rs
+│       └── commands.rs
+└── tests/
+    └── library_flow.rs        # integration tests
+```
+
+---
+
+## 6. Domain model
+
+### `BookId`
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BookId(pub u32);
+```
+
+A newtype, so a `BookId` can't be passed where a `MemberId` is expected.
+
+### `BookStatus`
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookStatus {
+    Available,
+    Borrowed,
+    Lost,
+    Damaged, // Lesson 3 exercise
+}
+```
+
+It implements `Display` and prints the variant name.
+
+### `Book`
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | `BookId` | |
+| `title` | `String` | |
+| `author` | `String` | |
+| `year` | `u16` | |
+| `pages` | `u16` | |
+| `status` | `BookStatus` | Always `Available` on creation |
+
+All fields are **private**. Read access is through getters: `id()`, `title() -> &str`, `author() -> &str`, `year()`, `pages()`, `status()`, `is_available()`.
+
+**Constructor:** `Book::new(id, title: impl Into<String>, author: impl Into<String>, year, pages)`
+
+**Display:** `[7] Dune by Frank Herbert (1965, 412 pages)`
+
+### Book state rules
+
+Status can only change through these methods:
+
+| Method | From | To | Error otherwise |
+|---|---|---|---|
+| `lend()` | Available | Borrowed | Borrowed: `"book is already borrowed"` · Lost: `"book is lost"` · Damaged: `"book is damaged"` |
+| `return_book()` | Borrowed | Available | Available: `"book is not borrowed"` · Lost: `"book is lost"` · Damaged: `"book is damaged"` |
+| `mark_lost()` | any | Lost | — |
+| `mark_damaged()` | any | Damaged | — |
+| `repair()` | Damaged | Available | any other status is an error |
+
+Errors are currently `Result<(), &'static str>`. **Lesson 6** replaces them with `LibrisError`.
+
+The method is called `lend`, not `borrow`, to avoid clashing with the standard `Borrow` trait.
+
+### Planned entities
+
+- **`Member`**: `MemberId`, name, email, plus a borrowing limit.
+- **`Loan`**: `LoanId`, `BookId`, `MemberId`, loan date, due date, optional return date. `is_overdue(today)`.
+
+---
+
+## 7. Coding conventions
+
+- **Formatting and linting:** code must pass `cargo fmt` and `cargo clippy --all-targets -- -D warnings`.
+- **No `unwrap()` or `expect()`** outside tests. Return `Result` and propagate errors with `?`.
+- **Private fields by default.** Expose getters. Add setters only when a business rule allows the change.
+- **Borrow, don't clone.** Getters return `&str` or `&T` instead of cloning. Clone only when ownership is truly needed.
+- **Accept flexible input:** use `impl Into<String>` for owned string parameters.
+- **Choose the smallest type that fits** (`u16` for year and pages).
+- **Derive what's useful:** `Debug` on everything, `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` on small value types.
+- **`Display` for user output, `Debug` for developers.**
+- **Exhaustive `match`:** avoid `_ =>` wildcards on domain enums, so adding a variant forces every case to be handled.
+- **Docs:** `///` doc comments on public types and non-obvious functions.
+- **Naming:** `snake_case` for functions and modules, `PascalCase` for types, method names as verbs (`lend`, `mark_lost`).
+
+### Known gotcha: dead code fails the build
+
+Clippy runs with `-D warnings`. In a binary crate, an unused `pub fn` or an enum variant that's never constructed triggers `dead_code` and **blocks the commit**. Until `lib.rs` exists (planned), use every new method or variant in `main.rs`, or in a test **and** in `main.rs`.
+
+---
+
+## 8. Testing
+
+- **Unit tests** go in a `#[cfg(test)] mod tests` block at the bottom of each file.
+- Use a small fixture helper (for example `fn dune() -> Book`) to avoid repeating setup.
+- Test the **happy path and every error branch** of each state transition.
+- **Integration tests** (in `tests/`) arrive once `lib.rs` exists and cover full flows: add a book, register a member, lend, return, check overdue loans.
+- Tests run on every commit through pre-commit.
+
+---
+
+## 9. Git conventions
+
+[Conventional Commits](https://www.conventionalcommits.org/):
+
+```
+<type>(<scope>): <summary>
+```
+
+| Type | Use |
+|---|---|
+| `feat` | new feature |
+| `fix` | bug fix |
+| `refactor` | code change with no behaviour change |
+| `test` | tests only |
+| `docs` | documentation |
+| `chore` | tooling, config |
+
+Scopes: `domain`, `repo`, `service`, `cli`, `error`, `tooling`.
+
+Examples:
+
+```
+chore: initial project with pre-commit hooks
+feat(domain): add Book entity with BookId newtype
+feat(domain): add BookStatus with lend/return rules
+```
+
+---
+
+## 10. Roadmap (lessons)
+
+| # | Lesson | Concepts | Status |
+|---|---|---|---|
+| 1 | Project setup and tooling | cargo, git, pre-commit, fmt, clippy | ✅ Done |
+| 2 | `Book` struct | modules, structs, private fields, getters, newtype, `Display`, unit tests | ✅ Done |
+| 3 | `BookStatus` | `enum`, exhaustive `match`, `&mut self`, `Result`, `if let`, `matches!` | 🔄 In progress (`Damaged` exercise) |
+| 4 | `Member` + `MemberId` | reusing patterns, validation in constructors | ⏳ |
+| 5 | `Loan` | dates (`chrono`), `Option`, `is_overdue` | ⏳ |
+| 6 | `LibrisError` | custom error enum, `thiserror`, `?` operator | ⏳ |
+| 7 | Repository traits + in-memory implementation | traits, `HashMap`, Interface Segregation | ⏳ |
+| 8 | `LibraryService` | generics, trait bounds, dependency injection | ⏳ |
+| 9 | Builder for `Book` | Builder pattern, method chaining | ⏳ |
+| 10 | `lib.rs` + integration tests | crate layout, `tests/` folder | ⏳ |
+| 11 | CLI | `clap` derive, subcommands | ⏳ |
+| 12 | JSON persistence | `serde`, file I/O, a second repository implementation | ⏳ |
+| 13 | Overdue report + v1 polish | iterators, `filter`/`map`, README, tag `v1.0.0` | ⏳ |
+
+Update the **Status** column as lessons are completed.
+
+---
+
+## 11. Definition of done (per lesson)
+
+- [ ] Code compiles with no warnings
+- [ ] `cargo fmt` and `cargo clippy -- -D warnings` pass
+- [ ] New behaviour has unit tests, including error branches
+- [ ] Every new public item is used (no dead code)
+- [ ] Committed with a Conventional Commit message
+- [ ] Roadmap status updated in this file

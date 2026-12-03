@@ -3,7 +3,7 @@ mod domain;
 use domain::book::{Book, BookId};
 
 fn main() {
-    let book = Book::new(
+    let mut book = Book::new(
         BookId(1),
         "The Rust Programming Language",
         "Steve Klabnik",
@@ -20,4 +20,17 @@ fn main() {
         book.year(),
         book.pages()
     );
+
+    println!("status: {}", book.status());
+    println!("available? {}", book.is_available());
+    println!("lend: {:?}", book.lend());
+    println!("lend again: {:?}", book.lend());
+    println!("return: {:?}", book.return_book());
+    book.mark_lost();
+    println!("lend lost: {:?}", book.lend());
+    println!("status: {}", book.status());
+    book.mark_damaged();
+    println!("lend damaged: {:?}", book.lend());
+    println!("repair: {:?}", book.repair());
+    println!("status: {}", book.status());
 }

@@ -5,6 +5,27 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BookId(pub u32);
 
+/// Where a book is in its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookStatus {
+    Available,
+    Borrowed,
+    Lost,
+    Damaged,
+}
+
+impl fmt::Display for BookStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            BookStatus::Available => "Available",
+            BookStatus::Borrowed => "Borrowed",
+            BookStatus::Lost => "Lost",
+            BookStatus::Damaged => "Damaged",
+        };
+        write!(f, "{name}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Book {
     id: BookId,
@@ -12,6 +33,7 @@ pub struct Book {
     author: String,
     year: u16,
     pages: u16,
+    status: BookStatus,
 }
 
 impl Book {
@@ -28,6 +50,7 @@ impl Book {
             author: author.into(),
             year,
             pages,
+            status: BookStatus::Available,
         }
     }
 
@@ -50,6 +73,63 @@ impl Book {
     pub fn pages(&self) -> u16 {
         self.pages
     }
+
+    pub fn status(&self) -> BookStatus {
+        self.status
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.status == BookStatus::Available
+    }
+
+    /// Available -> Borrowed.
+    pub fn lend(&mut self) -> Result<(), &'static str> {
+        match self.status {
+            BookStatus::Available => {
+                self.status = BookStatus::Borrowed;
+                Ok(())
+            }
+            BookStatus::Borrowed => Err("book is already borrowed"),
+            BookStatus::Lost => Err("book is lost"),
+            BookStatus::Damaged => Err("book is damaged"),
+        }
+    }
+
+    /// Borrowed -> Available.
+    pub fn return_book(&mut self) -> Result<(), &'static str> {
+        match self.status {
+            BookStatus::Borrowed => {
+                self.status = BookStatus::Available;
+                Ok(())
+            }
+            BookStatus::Available => Err("book is not borrowed"),
+            BookStatus::Lost => Err("book is lost"),
+            BookStatus::Damaged => Err("book is damaged"),
+        }
+    }
+
+    /// Any -> Lost.
+    pub fn mark_lost(&mut self) {
+        self.status = BookStatus::Lost;
+    }
+
+    /// Any -> Damaged.
+    pub fn mark_damaged(&mut self) {
+        self.status = BookStatus::Damaged;
+    }
+
+    /// Damaged -> Available.
+    pub fn repair(&mut self) -> Result<(), &'static str> {
+        match self.status {
+            BookStatus::Damaged => {
+                self.status = BookStatus::Available;
+                Ok(())
+            }
+            BookStatus::Available => Err("book is not damaged"),
+            BookStatus::Borrowed => Err("book is not damaged"),
+            BookStatus::Lost => Err("book is not damaged"),
+        }
+    }
 }
 
 impl fmt::Display for Book {
@@ -65,6 +145,45 @@ impl fmt::Display for Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dune() -> Book {
+        Book::new(BookId(1), "Dune", "Frank Herbert", 1965, 412)
+    }
+
+    #[test]
+    fn new_book_is_available() {
+        assert_eq!(dune().status(), BookStatus::Available);
+        assert!(dune().is_available());
+    }
+
+    #[test]
+    fn lend_then_return() {
+        let mut b = dune();
+        assert_eq!(b.lend(), Ok(()));
+        assert_eq!(b.status(), BookStatus::Borrowed);
+        assert_eq!(b.return_book(), Ok(()));
+        assert_eq!(b.status(), BookStatus::Available);
+    }
+
+    #[test]
+    fn cannot_lend_twice() {
+        let mut b = dune();
+        b.lend().unwrap();
+        assert_eq!(b.lend(), Err("book is already borrowed"));
+    }
+
+    #[test]
+    fn cannot_return_available_book() {
+        assert_eq!(dune().return_book(), Err("book is not borrowed"));
+    }
+
+    #[test]
+    fn lost_book_cannot_move() {
+        let mut b = dune();
+        b.mark_lost();
+        assert_eq!(b.lend(), Err("book is lost"));
+        assert_eq!(b.return_book(), Err("book is lost"));
+    }
 
     #[test]
     fn new_book_stores_fields() {
@@ -83,5 +202,32 @@ mod tests {
             book.to_string(),
             "[7] Dune by Frank Herbert (1965, 412 pages)"
         );
+    }
+
+    #[test]
+    fn damaged_book_cannot_move() {
+        let mut b = dune();
+        b.mark_damaged();
+        assert_eq!(b.status(), BookStatus::Damaged);
+        assert_eq!(b.lend(), Err("book is damaged"));
+        assert_eq!(b.return_book(), Err("book is damaged"));
+    }
+
+    #[test]
+    fn repair_damaged_book() {
+        let mut b = dune();
+        b.mark_damaged();
+        assert_eq!(b.repair(), Ok(()));
+        assert_eq!(b.status(), BookStatus::Available);
+    }
+
+    #[test]
+    fn cannot_repair_healthy_book() {
+        let mut b = dune();
+        assert_eq!(b.repair(), Err("book is not damaged"));
+        b.lend().unwrap();
+        assert_eq!(b.repair(), Err("book is not damaged"));
+        b.mark_lost();
+        assert_eq!(b.repair(), Err("book is not damaged"));
     }
 }
