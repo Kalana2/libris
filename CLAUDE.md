@@ -307,8 +307,8 @@ feat(domain): add BookStatus with lend/return rules
 |---|---|---|---|
 | 1 | Project setup and tooling | cargo, git, pre-commit, fmt, clippy | ✅ Done |
 | 2 | `Book` struct | modules, structs, private fields, getters, newtype, `Display`, unit tests | ✅ Done |
-| 3 | `BookStatus` | `enum`, exhaustive `match`, `&mut self`, `Result`, `if let`, `matches!` | 🔄 In progress (`Damaged` exercise) |
-| 4 | `Member` + `MemberId` | reusing patterns, validation in constructors | ⏳ |
+| 3 | `BookStatus` | `enum`, exhaustive `match`, `&mut self`, `Result`, `if let`, `matches!` | ✅ Done |
+| 4 | `Member` + `MemberId` | reusing patterns, validation in constructors | ✅ Done |
 | 5 | `Loan` | dates (`chrono`), `Option`, `is_overdue` | ⏳ |
 | 6 | `LibrisError` | custom error enum, `thiserror`, `?` operator | ⏳ |
 | 7 | Repository traits + in-memory implementation | traits, `HashMap`, Interface Segregation | ⏳ |
