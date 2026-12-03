@@ -8,14 +8,16 @@ fn main() {
         "The Rust Programming Language",
         "Steve Klabnik",
         2018,
+        552,
     );
 
     println!("{book}");
     println!(
-        "id={} title={} author={} year={}",
+        "id={} title={} author={} year={} pages={}",
         book.id().0,
         book.title(),
         book.author(),
-        book.year()
+        book.year(),
+        book.pages()
     );
 }
