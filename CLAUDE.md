@@ -310,7 +310,7 @@ feat(domain): add BookStatus with lend/return rules
 | 3 | `BookStatus` | `enum`, exhaustive `match`, `&mut self`, `Result`, `if let`, `matches!` | ✅ Done |
 | 4 | `Member` + `MemberId` | reusing patterns, validation in constructors | ✅ Done |
 | 5 | `Loan` | dates (`chrono`), `Option`, `is_overdue` | ✅ Done |
-| 6 | `LibrisError` | custom error enum, `thiserror`, `?` operator | ⏳ |
+| 6 | `LibrisError` | custom error enum, `thiserror`, `?` operator | ✅ Done |
 | 7 | Repository traits + in-memory implementation | traits, `HashMap`, Interface Segregation | ⏳ |
 | 8 | `LibraryService` | generics, trait bounds, dependency injection | ⏳ |
 | 9 | Builder for `Book` | Builder pattern, method chaining | ⏳ |
