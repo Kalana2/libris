@@ -1,6 +1,7 @@
 mod domain;
 
 use domain::book::{Book, BookId};
+use domain::member::{Member, MemberId};
 
 fn main() {
     let mut book = Book::new(
@@ -33,4 +34,19 @@ fn main() {
     println!("lend damaged: {:?}", book.lend());
     println!("repair: {:?}", book.repair());
     println!("status: {}", book.status());
+
+    match Member::new(MemberId(1), "Alice", "alice@example.com") {
+        // NEW
+        Ok(m) => println!("{m} (limit {})", m.borrow_limit()),
+        Err(e) => println!("invalid member: {e}"),
+    }
+    println!("{:?}", Member::new(MemberId(2), "", "bob@example.com")); // NEW
+    println!("{:?}", Member::new(MemberId(3), "Bob", "bob")); // NEW
+    println!("{:?}", Member::new(MemberId(5), "x".repeat(101), "x@y.z"));
+
+    // getters still unused in main, so use them too:
+    if let Ok(m) = Member::new(MemberId(4), "Carol", "carol@example.com") {
+        // NEW
+        println!("{} {} {}", m.id().0, m.name(), m.email()); // NEW
+    }
 }
