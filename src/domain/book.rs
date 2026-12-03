@@ -1,5 +1,7 @@
 use std::fmt;
 
+use super::error::LibrisError;
+
 /// A unique ID for a book. Wrapping u32 means a BookId
 /// can never be mixed up with a MemberId later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,28 +85,28 @@ impl Book {
     }
 
     /// Available -> Borrowed.
-    pub fn lend(&mut self) -> Result<(), &'static str> {
+    pub fn lend(&mut self) -> Result<(), LibrisError> {
         match self.status {
             BookStatus::Available => {
                 self.status = BookStatus::Borrowed;
                 Ok(())
             }
-            BookStatus::Borrowed => Err("book is already borrowed"),
-            BookStatus::Lost => Err("book is lost"),
-            BookStatus::Damaged => Err("book is damaged"),
+            BookStatus::Borrowed => Err(LibrisError::BookAlreadyBorrowed),
+            BookStatus::Lost => Err(LibrisError::BookLost),
+            BookStatus::Damaged => Err(LibrisError::BookDamaged),
         }
     }
 
     /// Borrowed -> Available.
-    pub fn return_book(&mut self) -> Result<(), &'static str> {
+    pub fn return_book(&mut self) -> Result<(), LibrisError> {
         match self.status {
             BookStatus::Borrowed => {
                 self.status = BookStatus::Available;
                 Ok(())
             }
-            BookStatus::Available => Err("book is not borrowed"),
-            BookStatus::Lost => Err("book is lost"),
-            BookStatus::Damaged => Err("book is damaged"),
+            BookStatus::Available => Err(LibrisError::BookNotBorrowed),
+            BookStatus::Lost => Err(LibrisError::BookLost),
+            BookStatus::Damaged => Err(LibrisError::BookDamaged),
         }
     }
 
@@ -119,15 +121,15 @@ impl Book {
     }
 
     /// Damaged -> Available.
-    pub fn repair(&mut self) -> Result<(), &'static str> {
+    pub fn repair(&mut self) -> Result<(), LibrisError> {
         match self.status {
             BookStatus::Damaged => {
                 self.status = BookStatus::Available;
                 Ok(())
             }
-            BookStatus::Available => Err("book is not damaged"),
-            BookStatus::Borrowed => Err("book is not damaged"),
-            BookStatus::Lost => Err("book is not damaged"),
+            BookStatus::Available => Err(LibrisError::BookNotDamaged),
+            BookStatus::Borrowed => Err(LibrisError::BookNotDamaged),
+            BookStatus::Lost => Err(LibrisError::BookNotDamaged),
         }
     }
 }
@@ -169,20 +171,20 @@ mod tests {
     fn cannot_lend_twice() {
         let mut b = dune();
         b.lend().unwrap();
-        assert_eq!(b.lend(), Err("book is already borrowed"));
+        assert_eq!(b.lend(), Err(LibrisError::BookAlreadyBorrowed));
     }
 
     #[test]
     fn cannot_return_available_book() {
-        assert_eq!(dune().return_book(), Err("book is not borrowed"));
+        assert_eq!(dune().return_book(), Err(LibrisError::BookNotBorrowed));
     }
 
     #[test]
     fn lost_book_cannot_move() {
         let mut b = dune();
         b.mark_lost();
-        assert_eq!(b.lend(), Err("book is lost"));
-        assert_eq!(b.return_book(), Err("book is lost"));
+        assert_eq!(b.lend(), Err(LibrisError::BookLost));
+        assert_eq!(b.return_book(), Err(LibrisError::BookLost));
     }
 
     #[test]
@@ -209,8 +211,8 @@ mod tests {
         let mut b = dune();
         b.mark_damaged();
         assert_eq!(b.status(), BookStatus::Damaged);
-        assert_eq!(b.lend(), Err("book is damaged"));
-        assert_eq!(b.return_book(), Err("book is damaged"));
+        assert_eq!(b.lend(), Err(LibrisError::BookDamaged));
+        assert_eq!(b.return_book(), Err(LibrisError::BookDamaged));
     }
 
     #[test]
@@ -224,10 +226,10 @@ mod tests {
     #[test]
     fn cannot_repair_healthy_book() {
         let mut b = dune();
-        assert_eq!(b.repair(), Err("book is not damaged"));
+        assert_eq!(b.repair(), Err(LibrisError::BookNotDamaged));
         b.lend().unwrap();
-        assert_eq!(b.repair(), Err("book is not damaged"));
+        assert_eq!(b.repair(), Err(LibrisError::BookNotDamaged));
         b.mark_lost();
-        assert_eq!(b.repair(), Err("book is not damaged"));
+        assert_eq!(b.repair(), Err(LibrisError::BookNotDamaged));
     }
 }

@@ -1,5 +1,7 @@
 use std::fmt;
 
+use super::error::LibrisError;
+
 /// Default number of books a member may borrow at once.
 const DEFAULT_BORROW_LIMIT: u8 = 3;
 
@@ -25,18 +27,18 @@ impl Member {
         id: MemberId,
         name: impl Into<String>,
         email: impl Into<String>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, LibrisError> {
         let name = name.into();
         let email = email.into();
 
         if name.trim().is_empty() {
-            return Err("name must not be empty");
+            return Err(LibrisError::EmptyName);
         }
         if name.chars().count() > MAX_NAME_LEN {
-            return Err("name is too long");
+            return Err(LibrisError::NameTooLong);
         }
         if !email.contains('@') {
-            return Err("email must contain '@'");
+            return Err(LibrisError::InvalidEmail);
         }
 
         Ok(Self {
@@ -91,7 +93,7 @@ mod tests {
     fn rejects_empty_name() {
         assert_eq!(
             Member::new(MemberId(1), "   ", "a@b.c"),
-            Err("name must not be empty")
+            Err(LibrisError::EmptyName)
         );
     }
 
@@ -100,7 +102,7 @@ mod tests {
         let long = "a".repeat(MAX_NAME_LEN + 1);
         assert_eq!(
             Member::new(MemberId(1), long, "a@b.c"),
-            Err("name is too long")
+            Err(LibrisError::NameTooLong)
         );
     }
 
@@ -121,7 +123,7 @@ mod tests {
     fn rejects_email_without_at() {
         assert_eq!(
             Member::new(MemberId(1), "Alice", "alice.example.com"),
-            Err("email must contain '@'")
+            Err(LibrisError::InvalidEmail)
         );
     }
 

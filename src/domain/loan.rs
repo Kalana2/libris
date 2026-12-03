@@ -1,6 +1,7 @@
 use chrono::NaiveDate;
 
 use super::book::BookId;
+use super::error::LibrisError;
 use super::member::MemberId;
 
 /// A unique ID for a loan.
@@ -26,9 +27,9 @@ impl Loan {
         member_id: MemberId,
         loan_date: NaiveDate,
         due_date: NaiveDate,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, LibrisError> {
         if due_date < loan_date {
-            return Err("due date is before loan date");
+            return Err(LibrisError::DueBeforeLoan);
         }
         Ok(Self {
             id,
@@ -70,12 +71,12 @@ impl Loan {
 
     /// Records the return. A loan can only be returned once, and not
     /// before it started.
-    pub fn mark_returned(&mut self, date: NaiveDate) -> Result<(), &'static str> {
+    pub fn mark_returned(&mut self, date: NaiveDate) -> Result<(), LibrisError> {
         if self.is_returned() {
-            return Err("loan is already returned");
+            return Err(LibrisError::LoanAlreadyReturned);
         }
         if date < self.loan_date {
-            return Err("return date is before loan date");
+            return Err(LibrisError::ReturnBeforeLoan);
         }
         self.return_date = Some(date);
         Ok(())
@@ -135,7 +136,7 @@ mod tests {
             date(2026, 1, 10),
             date(2026, 1, 1),
         );
-        assert_eq!(r, Err("due date is before loan date"));
+        assert_eq!(r, Err(LibrisError::DueBeforeLoan));
     }
 
     #[test]
@@ -175,7 +176,7 @@ mod tests {
         l.mark_returned(date(2026, 1, 5)).unwrap();
         assert_eq!(
             l.mark_returned(date(2026, 1, 6)),
-            Err("loan is already returned")
+            Err(LibrisError::LoanAlreadyReturned)
         );
     }
 
@@ -184,7 +185,7 @@ mod tests {
         let mut l = loan();
         assert_eq!(
             l.mark_returned(date(2025, 12, 31)),
-            Err("return date is before loan date")
+            Err(LibrisError::ReturnBeforeLoan)
         );
         assert!(!l.is_returned());
     }
