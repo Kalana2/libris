@@ -1,5 +1,7 @@
 pub mod commands;
 
+use std::path::PathBuf;
+
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 
@@ -7,6 +9,10 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "libris", version, about)]
 pub struct Cli {
+    /// Directory that holds books.json, members.json and loans.json
+    #[arg(long, global = true, default_value = "data")]
+    pub data_dir: PathBuf,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -153,6 +159,20 @@ mod tests {
         .unwrap();
         let expected = NaiveDate::from_ymd_opt(2026, 1, 1);
         assert!(matches!(cli.command, Command::Lend { date, .. } if date == expected));
+    }
+
+    #[test]
+    fn data_dir_defaults_to_data() {
+        let cli = Cli::try_parse_from(["libris", "list-books"]).unwrap();
+        assert_eq!(cli.data_dir, PathBuf::from("data"));
+    }
+
+    #[test]
+    fn data_dir_can_be_set_before_or_after_the_command() {
+        let before = Cli::try_parse_from(["libris", "--data-dir", "x", "list-books"]).unwrap();
+        assert_eq!(before.data_dir, PathBuf::from("x"));
+        let after = Cli::try_parse_from(["libris", "list-books", "--data-dir", "y"]).unwrap();
+        assert_eq!(after.data_dir, PathBuf::from("y"));
     }
 
     #[test]

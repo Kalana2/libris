@@ -3,19 +3,18 @@ mod cli;
 use clap::Parser;
 use cli::{Cli, commands};
 use libris::LibrisError;
-use libris::repository::in_memory::{
-    InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
-};
+use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
 use libris::service::library::LibraryService;
 
 fn run(cli: Cli) -> Result<String, LibrisError> {
+    let Cli { data_dir, command } = cli;
     let mut service = LibraryService::new(
-        InMemoryBookRepository::new(),
-        InMemoryMemberRepository::new(),
-        InMemoryLoanRepository::new(),
+        JsonBookRepository::open(data_dir.join("books.json"))?,
+        JsonMemberRepository::open(data_dir.join("members.json"))?,
+        JsonLoanRepository::open(data_dir.join("loans.json"))?,
     );
     let today = chrono::Local::now().date_naive();
-    commands::execute(&mut service, cli.command, today)
+    commands::execute(&mut service, command, today)
 }
 
 fn main() {
