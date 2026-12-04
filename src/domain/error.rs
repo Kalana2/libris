@@ -50,4 +50,10 @@ pub enum LibrisError {
     LoanNotFound(LoanId),
     #[error("date is out of range")]
     DateOutOfRange,
+
+    // Builder
+    #[error("missing required field: {0}")]
+    MissingField(&'static str),
+    #[error("book must have at least one page")]
+    InvalidPages,
 }

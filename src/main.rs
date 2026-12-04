@@ -4,20 +4,40 @@ mod service;
 
 use chrono::NaiveDate;
 use domain::book::{Book, BookId};
+use domain::error::LibrisError;
 use domain::loan::{Loan, LoanId};
 use domain::member::{Member, MemberId};
 use repository::in_memory::{InMemoryBookRepository, InMemoryMemberRepository};
 use repository::{BookRepository, MemberRepository};
 use service::library::LibraryService;
 
+fn new_book(
+    id: u32,
+    title: &str,
+    author: &str,
+    year: u16,
+    pages: u16,
+) -> Result<Book, LibrisError> {
+    Book::builder()
+        .id(BookId(id))
+        .title(title)
+        .author(author)
+        .year(year)
+        .pages(pages)
+        .build()
+}
+
 fn main() {
-    let mut book = Book::new(
-        BookId(1),
+    let Ok(mut book) = new_book(
+        1,
         "The Rust Programming Language",
         "Steve Klabnik",
         2018,
         552,
-    );
+    ) else {
+        println!("invalid book");
+        return;
+    };
 
     println!("{book}");
     println!(
@@ -91,9 +111,18 @@ fn main() {
     );
 
     let mut repo = InMemoryBookRepository::new();
-    let _ = repo.add(Book::new(BookId(2), "Dune", "Frank Herbert", 1965, 412));
-    let _ = repo.add(Book::new(BookId(1), "Emma", "Jane Austen", 1815, 474));
-    println!("{:?}", repo.add(Book::new(BookId(1), "Dup", "X", 2000, 1))); // Err(DuplicateBook)
+    for (id, title, author, year, pages) in [
+        (2, "Dune", "Frank Herbert", 1965, 412),
+        (1, "Emma", "Jane Austen", 1815, 474),
+    ] {
+        if let Ok(b) = new_book(id, title, author, year, pages) {
+            let _ = repo.add(b);
+        }
+    }
+    if let Ok(b) = new_book(1, "Dup", "X", 2000, 1) {
+        println!("{:?}", repo.add(b));
+    }
+    println!("{:?}", new_book(3, "Empty", "X", 2000, 0));
     for b in repo.list() {
         println!("{b}");
     }
@@ -135,7 +164,9 @@ fn main() {
         InMemoryBookRepository::new(),
         InMemoryMemberRepository::new(),
     );
-    let _ = service.add_book(Book::new(BookId(1), "Dune", "Frank Herbert", 1965, 412));
+    if let Ok(b) = new_book(1, "Dune", "Frank Herbert", 1965, 412) {
+        let _ = service.add_book(b);
+    }
     if let Ok(m) = Member::new(MemberId(1), "Alice", "alice@example.com") {
         let _ = service.add_member(m);
     }
@@ -151,4 +182,20 @@ fn main() {
         println!("return again: {:?}", service.return_book(id, today));
     }
     println!("{:?}", service.return_book(LoanId(99), today));
+
+    let built = Book::builder()
+        .id(BookId(10))
+        .title("Emma")
+        .author("Jane Austen")
+        .year(1815)
+        .pages(474)
+        .build();
+    match built {
+        Ok(b) => println!("built: {b}"),
+        Err(e) => println!("build failed: {e}"),
+    }
+    println!(
+        "{:?}",
+        Book::builder().id(BookId(11)).title("No author").build()
+    );
 }

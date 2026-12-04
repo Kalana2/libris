@@ -102,8 +102,15 @@ mod tests {
             InMemoryBookRepository::new(),
             InMemoryMemberRepository::new(),
         );
-        s.add_book(Book::new(BookId(1), "Dune", "Frank Herbert", 1965, 412))
+        let book = Book::builder()
+            .id(BookId(1))
+            .title("Dune")
+            .author("Frank Herbert")
+            .year(1965)
+            .pages(412)
+            .build()
             .unwrap();
+        s.add_book(book).unwrap();
         s.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
             .unwrap();
         s

@@ -96,7 +96,14 @@ mod tests {
     use super::*;
 
     fn book(id: u32) -> Book {
-        Book::new(BookId(id), "Dune", "Frank Herbert", 1965, 412)
+        Book::builder()
+            .id(BookId(id))
+            .title("Dune")
+            .author("Frank Herbert")
+            .year(1965)
+            .pages(412)
+            .build()
+            .unwrap()
     }
 
     fn member(id: u32) -> Member {
