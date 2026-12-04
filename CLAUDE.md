@@ -42,7 +42,7 @@ This is a **learning** repo. Follow these rules:
 
 | Tool | Purpose |
 |---|---|
-| Rust (stable, edition 2021) | Language |
+| Rust (stable, edition 2024) | Language |
 | Cargo | Build, run, test |
 | `rustfmt` | Formatting |
 | `clippy` | Linting (warnings are errors) |
@@ -137,11 +137,30 @@ CLI (main.rs)  →  Service  →  Repository (trait)  →  Domain
 libris/
 ├── .pre-commit-config.yaml
 ├── Cargo.toml
-└── src/
-    ├── main.rs
-    └── domain/
-        ├── mod.rs        # pub mod book;
-        └── book.rs       # BookId, BookStatus, Book
+├── CLAUDE.md
+├── README.md
+├── src/
+│   ├── main.rs                # composition root: opens the JSON repos, runs one command
+│   ├── lib.rs                 # exposes the modules so tests/ and other crates can use them
+│   ├── domain/
+│   │   ├── mod.rs
+│   │   ├── book.rs            # BookId, BookStatus, Book, BookBuilder
+│   │   ├── member.rs          # MemberId, Member
+│   │   ├── loan.rs            # LoanId, Loan
+│   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
+│   ├── repository/
+│   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository
+│   │   ├── in_memory.rs
+│   │   └── json.rs            # JSON repositories and their private record types
+│   ├── service/
+│   │   ├── mod.rs
+│   │   └── library.rs         # LibraryService
+│   └── cli/
+│       ├── mod.rs             # clap definitions (Cli, Command)
+│       └── commands.rs        # execute(): runs a command and returns the text
+└── tests/
+    ├── library_flow.rs        # integration test through the public API
+    └── persistence.rs         # data survives restarts
 ```
 
 ### Target (v1)
@@ -231,7 +250,7 @@ Status can only change through these methods:
 | `mark_damaged()` | any | Damaged | — |
 | `repair()` | Damaged | Available | any other status is an error |
 
-Errors are currently `Result<(), &'static str>`. **Lesson 6** replaces them with `LibrisError`.
+Errors are `Result<(), LibrisError>` (see `domain/error.rs`).
 
 The method is called `lend`, not `borrow`, to avoid clashing with the standard `Borrow` trait.
 
@@ -317,7 +336,7 @@ feat(domain): add BookStatus with lend/return rules
 | 10 | `lib.rs` + integration tests | crate layout, `tests/` folder | ✅ Done |
 | 11 | CLI | `clap` derive, subcommands | ✅ Done |
 | 12 | JSON persistence | `serde`, file I/O, a second repository implementation | ✅ Done |
-| 13 | Overdue report + v1 polish | iterators, `filter`/`map`, README, tag `v1.0.0` | ⏳ |
+| 13 | Overdue report + v1 polish | iterators, `filter`/`map`, README, tag `v1.0.0` | ✅ Done |
 
 Update the **Status** column as lessons are completed.
 
