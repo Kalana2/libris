@@ -44,6 +44,35 @@ impl<B: BookRepository, M: MemberRepository> LibraryService<B, M> {
     ///
     /// Everything that can fail without changing state runs first, so a
     /// failure never leaves a loan without a lent book.
+    ///
+    /// ```
+    /// use chrono::NaiveDate;
+    /// use libris::domain::book::{Book, BookId};
+    /// use libris::domain::member::{Member, MemberId};
+    /// use libris::repository::in_memory::{InMemoryBookRepository, InMemoryMemberRepository};
+    /// use libris::service::library::LibraryService;
+    ///
+    /// let mut service = LibraryService::new(
+    ///     InMemoryBookRepository::new(),
+    ///     InMemoryMemberRepository::new(),
+    /// );
+    /// let book = Book::builder()
+    ///     .id(BookId(1))
+    ///     .title("Dune")
+    ///     .author("Frank Herbert")
+    ///     .year(1965)
+    ///     .pages(412)
+    ///     .build()
+    ///     .unwrap();
+    /// service.add_book(book).unwrap();
+    /// service
+    ///     .add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
+    ///     .unwrap();
+    ///
+    /// let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    /// let loan_id = service.lend_book(BookId(1), MemberId(1), today).unwrap();
+    /// assert_eq!(service.loans()[0].id(), loan_id);
+    /// ```
     pub fn lend_book(
         &mut self,
         book_id: BookId,
