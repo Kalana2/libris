@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+
 use chrono::{Days, NaiveDate};
 
 use crate::domain::book::{Book, BookId};
@@ -61,6 +63,46 @@ where
 
     pub fn get_loan(&self, id: LoanId) -> Result<&Loan, LibrisError> {
         self.loans.get(id)
+    }
+
+    /// Books whose title or author contains `text`, ignoring case.
+    pub fn find_books(&self, text: &str) -> Vec<&Book> {
+        let needle = text.to_lowercase();
+        self.books
+            .list()
+            .into_iter()
+            .filter(|b| {
+                b.title().to_lowercase().contains(&needle)
+                    || b.author().to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Removes a book. A book with an open loan cannot be removed.
+    pub fn remove_book(&mut self, id: BookId) -> Result<Book, LibrisError> {
+        self.books.get(id)?;
+        let on_loan = self
+            .loans
+            .list()
+            .iter()
+            .any(|l| l.book_id() == id && !l.is_returned());
+        if on_loan {
+            return Err(LibrisError::BookStillBorrowed(id));
+        }
+        self.books.remove(id)
+    }
+
+    /// Open loans past their due date with the number of days late,
+    /// most overdue first.
+    pub fn overdue_loans(&self, today: NaiveDate) -> Vec<(&Loan, i64)> {
+        let mut overdue: Vec<(&Loan, i64)> = self
+            .loans
+            .list()
+            .into_iter()
+            .filter_map(|loan| loan.days_overdue(today).map(|days| (loan, days)))
+            .collect();
+        overdue.sort_by_key(|&(loan, days)| (Reverse(days), loan.id().0));
+        overdue
     }
 
     /// One more than the highest loan ID in storage, so IDs stay unique
@@ -314,5 +356,107 @@ mod tests {
             Err(LibrisError::ReturnBeforeLoan)
         );
         assert!(!s.books.get(BookId(1)).unwrap().is_available());
+    }
+
+    fn add_book(s: &mut TestService, id: u32) {
+        let book = Book::builder()
+            .id(BookId(id))
+            .title("Dune")
+            .author("Frank Herbert")
+            .year(1965)
+            .pages(412)
+            .build()
+            .unwrap();
+        s.add_book(book).unwrap();
+    }
+
+    #[test]
+    fn overdue_loans_are_listed_most_late_first() {
+        let mut s = service();
+        add_book(&mut s, 2);
+        add_book(&mut s, 3);
+        s.lend_book(BookId(1), MemberId(1), date(2026, 1, 5))
+            .unwrap(); // due 01-19
+        s.lend_book(BookId(2), MemberId(1), date(2026, 1, 1))
+            .unwrap(); // due 01-15
+        s.lend_book(BookId(3), MemberId(1), date(2026, 2, 1))
+            .unwrap(); // due 02-15
+
+        let overdue = s.overdue_loans(date(2026, 2, 1));
+        let summary: Vec<(u32, i64)> = overdue.iter().map(|(l, d)| (l.book_id().0, *d)).collect();
+        assert_eq!(summary, vec![(2, 17), (1, 13)]); // book 3 is not due yet
+    }
+
+    #[test]
+    fn returned_loans_are_not_overdue() {
+        let mut s = service();
+        let id = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        s.return_book(id, date(2026, 1, 20)).unwrap();
+        assert!(s.overdue_loans(date(2026, 3, 1)).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_overdue_on_the_due_date() {
+        let mut s = service();
+        s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        assert!(s.overdue_loans(date(2026, 1, 15)).is_empty());
+        assert_eq!(s.overdue_loans(date(2026, 1, 16)).len(), 1);
+    }
+
+    #[test]
+    fn find_books_matches_title_or_author_ignoring_case() {
+        let mut s = service();
+        let emma = Book::builder()
+            .id(BookId(2))
+            .title("Emma")
+            .author("Jane Austen")
+            .year(1815)
+            .pages(474)
+            .build()
+            .unwrap();
+        s.add_book(emma).unwrap();
+
+        let ids =
+            |text: &str| -> Vec<u32> { s.find_books(text).iter().map(|b| b.id().0).collect() };
+        assert_eq!(ids("DUNE"), vec![1]);
+        assert_eq!(ids("herbert"), vec![1]);
+        assert_eq!(ids("austen"), vec![2]);
+        assert_eq!(ids("e"), vec![1, 2]);
+        assert!(ids("nothing like this").is_empty());
+    }
+
+    #[test]
+    fn remove_book_deletes_it() {
+        let mut s = service();
+        assert_eq!(s.remove_book(BookId(1)).unwrap().id(), BookId(1));
+        assert!(s.list_books().is_empty());
+    }
+
+    #[test]
+    fn remove_unknown_book_fails() {
+        let mut s = service();
+        assert_eq!(
+            s.remove_book(BookId(9)),
+            Err(LibrisError::BookNotFound(BookId(9)))
+        );
+    }
+
+    #[test]
+    fn cannot_remove_a_book_that_is_on_loan() {
+        let mut s = service();
+        let loan = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        assert_eq!(
+            s.remove_book(BookId(1)),
+            Err(LibrisError::BookStillBorrowed(BookId(1)))
+        );
+        assert_eq!(s.list_books().len(), 1);
+
+        s.return_book(loan, date(2026, 1, 5)).unwrap();
+        assert!(s.remove_book(BookId(1)).is_ok());
     }
 }

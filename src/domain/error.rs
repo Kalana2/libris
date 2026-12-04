@@ -47,15 +47,17 @@ pub enum LibrisError {
     #[error("loan {0} already exists")]
     DuplicateLoan(LoanId),
 
-    // Storage
-    #[error("storage error: {0}")]
-    Storage(String),
-
     // Service
     #[error("loan {0} not found")]
     LoanNotFound(LoanId),
+    #[error("book {0} is still on loan")]
+    BookStillBorrowed(BookId),
     #[error("date is out of range")]
     DateOutOfRange,
+
+    // Storage
+    #[error("storage error: {0}")]
+    Storage(String),
 
     // Builder
     #[error("missing required field: {0}")]

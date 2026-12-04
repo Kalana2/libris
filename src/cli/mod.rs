@@ -35,6 +35,16 @@ pub enum Command {
     },
     /// List all books
     ListBooks,
+    /// Find books whose title or author contains the text (ignoring case)
+    FindBook {
+        #[arg(long)]
+        text: String,
+    },
+    /// Remove a book that is not on loan
+    RemoveBook {
+        #[arg(long)]
+        id: u32,
+    },
     /// Register a member
     AddMember {
         #[arg(long)]
@@ -55,6 +65,12 @@ pub enum Command {
         #[arg(long)]
         member: u32,
         /// Loan date as YYYY-MM-DD (defaults to today)
+        #[arg(long)]
+        date: Option<NaiveDate>,
+    },
+    /// List open loans that are past their due date
+    Overdue {
+        /// Date to check against as YYYY-MM-DD (defaults to today)
         #[arg(long)]
         date: Option<NaiveDate>,
     },
@@ -173,6 +189,20 @@ mod tests {
         assert_eq!(before.data_dir, PathBuf::from("x"));
         let after = Cli::try_parse_from(["libris", "list-books", "--data-dir", "y"]).unwrap();
         assert_eq!(after.data_dir, PathBuf::from("y"));
+    }
+
+    #[test]
+    fn parses_find_and_remove_book() {
+        let cli = Cli::try_parse_from(["libris", "find-book", "--text", "dune"]).unwrap();
+        assert!(matches!(cli.command, Command::FindBook { ref text } if text == "dune"));
+        let cli = Cli::try_parse_from(["libris", "remove-book", "--id", "4"]).unwrap();
+        assert!(matches!(cli.command, Command::RemoveBook { id: 4 }));
+    }
+
+    #[test]
+    fn parses_overdue() {
+        let cli = Cli::try_parse_from(["libris", "overdue"]).unwrap();
+        assert!(matches!(cli.command, Command::Overdue { date: None }));
     }
 
     #[test]

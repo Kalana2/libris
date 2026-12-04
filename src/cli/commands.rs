@@ -42,16 +42,13 @@ where
             service.add_book(book)?;
             Ok(message)
         }
-        Command::ListBooks => {
-            let books = service.list_books();
-            if books.is_empty() {
-                return Ok("no books".to_string());
-            }
-            let lines: Vec<String> = books
-                .iter()
-                .map(|b| format!("{b} [{}]", b.status()))
-                .collect();
-            Ok(lines.join("\n"))
+        Command::ListBooks => Ok(book_lines(&service.list_books(), "no books")),
+        Command::FindBook { text } => {
+            Ok(book_lines(&service.find_books(&text), "no matching books"))
+        }
+        Command::RemoveBook { id } => {
+            let book = service.remove_book(BookId(id))?;
+            Ok(format!("removed {book}"))
         }
         Command::AddMember { id, name, email } => {
             let member = Member::new(MemberId(id), name, email)?;
@@ -75,11 +72,43 @@ where
                 "loan {loan_id}: book {book} lent to member {member}, due {due}"
             ))
         }
+        Command::Overdue { date } => {
+            let overdue = service.overdue_loans(date.unwrap_or(today));
+            if overdue.is_empty() {
+                return Ok("no overdue loans".to_string());
+            }
+            let lines: Vec<String> = overdue
+                .iter()
+                .map(|(loan, days)| {
+                    format!(
+                        "loan {}: book {}, member {}, due {}, {} day(s) overdue",
+                        loan.id(),
+                        loan.book_id(),
+                        loan.member_id(),
+                        loan.due_date(),
+                        days
+                    )
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
         Command::Return { loan, date } => {
             service.return_book(LoanId(loan), date.unwrap_or(today))?;
             Ok(format!("loan {loan} returned"))
         }
     }
+}
+
+/// One line per book with its status, or `empty` when there are none.
+fn book_lines(books: &[&Book], empty: &str) -> String {
+    if books.is_empty() {
+        return empty.to_string();
+    }
+    let lines: Vec<String> = books
+        .iter()
+        .map(|b| format!("{b} [{}]", b.status()))
+        .collect();
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -295,6 +324,93 @@ mod tests {
                 }
             ),
             Err(LibrisError::LoanNotFound(LoanId(9)))
+        );
+    }
+
+    #[test]
+    fn overdue_reports_late_loans() {
+        let mut s = stocked();
+        let lend = Command::Lend {
+            book: 1,
+            member: 1,
+            date: Some(date(2026, 1, 1)),
+        };
+        run(&mut s, lend).unwrap();
+        assert_eq!(
+            run(
+                &mut s,
+                Command::Overdue {
+                    date: Some(date(2026, 2, 1))
+                }
+            ),
+            Ok("loan 1: book 1, member 1, due 2026-01-15, 17 day(s) overdue".to_string())
+        );
+    }
+
+    #[test]
+    fn overdue_is_empty_when_nothing_is_late() {
+        let mut s = stocked();
+        let lend = Command::Lend {
+            book: 1,
+            member: 1,
+            date: Some(date(2026, 1, 1)),
+        };
+        run(&mut s, lend).unwrap();
+        assert_eq!(
+            run(
+                &mut s,
+                Command::Overdue {
+                    date: Some(date(2026, 1, 15))
+                }
+            ),
+            Ok("no overdue loans".to_string())
+        );
+    }
+
+    #[test]
+    fn find_book_lists_matches() {
+        let mut s = stocked();
+        assert_eq!(
+            run(
+                &mut s,
+                Command::FindBook {
+                    text: "HERBERT".into()
+                }
+            ),
+            Ok("[1] Dune by Frank Herbert (1965, 412 pages) [Available]".to_string())
+        );
+        assert_eq!(
+            run(&mut s, Command::FindBook { text: "zzz".into() }),
+            Ok("no matching books".to_string())
+        );
+    }
+
+    #[test]
+    fn remove_book_removes_it() {
+        let mut s = stocked();
+        assert_eq!(
+            run(&mut s, Command::RemoveBook { id: 1 }),
+            Ok("removed [1] Dune by Frank Herbert (1965, 412 pages)".to_string())
+        );
+        assert_eq!(run(&mut s, Command::ListBooks), Ok("no books".to_string()));
+    }
+
+    #[test]
+    fn remove_book_errors_are_passed_through() {
+        let mut s = stocked();
+        assert_eq!(
+            run(&mut s, Command::RemoveBook { id: 9 }),
+            Err(LibrisError::BookNotFound(BookId(9)))
+        );
+        let lend = Command::Lend {
+            book: 1,
+            member: 1,
+            date: None,
+        };
+        run(&mut s, lend).unwrap();
+        assert_eq!(
+            run(&mut s, Command::RemoveBook { id: 1 }),
+            Err(LibrisError::BookStillBorrowed(BookId(1)))
         );
     }
 }
