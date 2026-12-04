@@ -14,10 +14,23 @@ pub struct Cli {
     pub data_dir: PathBuf,
 
     #[command(subcommand)]
-    pub command: Command,
+    pub command: TopCommand,
 }
 
-/// Everything the CLI can do.
+/// The top level: run the HTTP server, or run one library command.
+#[derive(Debug, Subcommand)]
+pub enum TopCommand {
+    /// Start the HTTP JSON API
+    Serve {
+        /// Port to listen on (on 127.0.0.1)
+        #[arg(long, default_value_t = 3000)]
+        port: u16,
+    },
+    #[command(flatten)]
+    Library(Command),
+}
+
+/// Everything the CLI can do with the library.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Add a book to the library
@@ -90,6 +103,14 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    /// The library command inside a parsed `Cli`; panics for `serve`.
+    fn library(cli: Cli) -> Command {
+        match cli.command {
+            TopCommand::Library(command) => command,
+            TopCommand::Serve { .. } => panic!("expected a library command"),
+        }
+    }
+
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
@@ -113,7 +134,7 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(
-            cli.command,
+            library(cli),
             Command::AddBook {
                 id: 1,
                 year: 1965,
@@ -126,9 +147,9 @@ mod tests {
     #[test]
     fn parses_list_commands() {
         let cli = Cli::try_parse_from(["libris", "list-books"]).unwrap();
-        assert!(matches!(cli.command, Command::ListBooks));
+        assert!(matches!(library(cli), Command::ListBooks));
         let cli = Cli::try_parse_from(["libris", "list-members"]).unwrap();
-        assert!(matches!(cli.command, Command::ListMembers));
+        assert!(matches!(library(cli), Command::ListMembers));
     }
 
     #[test]
@@ -144,14 +165,14 @@ mod tests {
             "alice@example.com",
         ])
         .unwrap();
-        assert!(matches!(cli.command, Command::AddMember { id: 2, .. }));
+        assert!(matches!(library(cli), Command::AddMember { id: 2, .. }));
     }
 
     #[test]
     fn lend_date_is_optional() {
         let cli = Cli::try_parse_from(["libris", "lend", "--book", "1", "--member", "2"]).unwrap();
         assert!(matches!(
-            cli.command,
+            library(cli),
             Command::Lend {
                 book: 1,
                 member: 2,
@@ -174,7 +195,15 @@ mod tests {
         ])
         .unwrap();
         let expected = NaiveDate::from_ymd_opt(2026, 1, 1);
-        assert!(matches!(cli.command, Command::Lend { date, .. } if date == expected));
+        assert!(matches!(library(cli), Command::Lend { date, .. } if date == expected));
+    }
+
+    #[test]
+    fn parses_serve_with_default_and_custom_port() {
+        let cli = Cli::try_parse_from(["libris", "serve"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::Serve { port: 3000 }));
+        let cli = Cli::try_parse_from(["libris", "serve", "--port", "8080"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::Serve { port: 8080 }));
     }
 
     #[test]
@@ -194,22 +223,22 @@ mod tests {
     #[test]
     fn parses_find_and_remove_book() {
         let cli = Cli::try_parse_from(["libris", "find-book", "--text", "dune"]).unwrap();
-        assert!(matches!(cli.command, Command::FindBook { ref text } if text == "dune"));
+        assert!(matches!(library(cli), Command::FindBook { ref text } if text == "dune"));
         let cli = Cli::try_parse_from(["libris", "remove-book", "--id", "4"]).unwrap();
-        assert!(matches!(cli.command, Command::RemoveBook { id: 4 }));
+        assert!(matches!(library(cli), Command::RemoveBook { id: 4 }));
     }
 
     #[test]
     fn parses_overdue() {
         let cli = Cli::try_parse_from(["libris", "overdue"]).unwrap();
-        assert!(matches!(cli.command, Command::Overdue { date: None }));
+        assert!(matches!(library(cli), Command::Overdue { date: None }));
     }
 
     #[test]
     fn parses_return() {
         let cli = Cli::try_parse_from(["libris", "return", "--loan", "3"]).unwrap();
         assert!(matches!(
-            cli.command,
+            library(cli),
             Command::Return {
                 loan: 3,
                 date: None
