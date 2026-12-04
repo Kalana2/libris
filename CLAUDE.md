@@ -311,8 +311,8 @@ feat(domain): add BookStatus with lend/return rules
 | 4 | `Member` + `MemberId` | reusing patterns, validation in constructors | ✅ Done |
 | 5 | `Loan` | dates (`chrono`), `Option`, `is_overdue` | ✅ Done |
 | 6 | `LibrisError` | custom error enum, `thiserror`, `?` operator | ✅ Done |
-| 7 | Repository traits + in-memory implementation | traits, `HashMap`, Interface Segregation | ⏳ |
-| 8 | `LibraryService` | generics, trait bounds, dependency injection | ⏳ |
+| 7 | Repository traits + in-memory implementation | traits, `HashMap`, Interface Segregation | ✅ Done |
+| 8 | `LibraryService` | generics, trait bounds, dependency injection | ✅ Done |
 | 9 | Builder for `Book` | Builder pattern, method chaining | ⏳ |
 | 10 | `lib.rs` + integration tests | crate layout, `tests/` folder | ⏳ |
 | 11 | CLI | `clap` derive, subcommands | ⏳ |
