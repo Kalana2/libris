@@ -44,6 +44,8 @@ pub enum LibrisError {
     MemberNotFound(MemberId),
     #[error("member {0} already exists")]
     DuplicateMember(MemberId),
+    #[error("loan {0} already exists")]
+    DuplicateLoan(LoanId),
 
     // Service
     #[error("loan {0} not found")]

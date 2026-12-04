@@ -2,6 +2,7 @@ pub mod in_memory;
 
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
+use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 
 /// Storage for books. The service depends on this trait, not on a
@@ -12,8 +13,8 @@ pub trait BookRepository {
 
     fn get(&self, id: BookId) -> Result<&Book, LibrisError>;
 
-    /// Mutable access, so the service can call `lend()` and similar.
-    fn get_mut(&mut self, id: BookId) -> Result<&mut Book, LibrisError>;
+    /// Replaces the stored book that has the same ID.
+    fn update(&mut self, book: Book) -> Result<(), LibrisError>;
 
     /// Removes and returns the book.
     fn remove(&mut self, id: BookId) -> Result<Book, LibrisError>;
@@ -30,11 +31,26 @@ pub trait MemberRepository {
 
     fn get(&self, id: MemberId) -> Result<&Member, LibrisError>;
 
-    fn get_mut(&mut self, id: MemberId) -> Result<&mut Member, LibrisError>;
+    /// Replaces the stored member that has the same ID.
+    fn update(&mut self, member: Member) -> Result<(), LibrisError>;
 
     /// Removes and returns the member.
     fn remove(&mut self, id: MemberId) -> Result<Member, LibrisError>;
 
     /// All members, ordered by ID.
     fn list(&self) -> Vec<&Member>;
+}
+
+/// Storage for loans. Loans are history, so there is no `remove`.
+pub trait LoanRepository {
+    /// Stores a new loan. Fails if the ID is already used.
+    fn add(&mut self, loan: Loan) -> Result<(), LibrisError>;
+
+    fn get(&self, id: LoanId) -> Result<&Loan, LibrisError>;
+
+    /// Replaces the stored loan that has the same ID.
+    fn update(&mut self, loan: Loan) -> Result<(), LibrisError>;
+
+    /// All loans, ordered by ID.
+    fn list(&self) -> Vec<&Loan>;
 }

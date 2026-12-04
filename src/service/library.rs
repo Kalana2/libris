@@ -4,27 +4,35 @@ use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
-use crate::repository::{BookRepository, MemberRepository};
+use crate::repository::{BookRepository, LoanRepository, MemberRepository};
 
 /// How long a loan lasts, in days.
 const LOAN_DAYS: u64 = 14;
 
 /// Use cases of the library. Generic over the storage, so it works with
-/// any `BookRepository` and `MemberRepository`.
-pub struct LibraryService<B: BookRepository, M: MemberRepository> {
+/// any `BookRepository`, `MemberRepository` and `LoanRepository`.
+pub struct LibraryService<B, M, L>
+where
+    B: BookRepository,
+    M: MemberRepository,
+    L: LoanRepository,
+{
     books: B,
     members: M,
-    loans: Vec<Loan>,
-    next_loan_id: u32,
+    loans: L,
 }
 
-impl<B: BookRepository, M: MemberRepository> LibraryService<B, M> {
-    pub fn new(books: B, members: M) -> Self {
+impl<B, M, L> LibraryService<B, M, L>
+where
+    B: BookRepository,
+    M: MemberRepository,
+    L: LoanRepository,
+{
+    pub fn new(books: B, members: M, loans: L) -> Self {
         Self {
             books,
             members,
-            loans: Vec::new(),
-            next_loan_id: 1,
+            loans,
         }
     }
 
@@ -46,32 +54,40 @@ impl<B: BookRepository, M: MemberRepository> LibraryService<B, M> {
         self.members.list()
     }
 
-    pub fn loans(&self) -> &[Loan] {
-        &self.loans
+    /// All loans, ordered by ID.
+    pub fn loans(&self) -> Vec<&Loan> {
+        self.loans.list()
     }
 
     pub fn get_loan(&self, id: LoanId) -> Result<&Loan, LibrisError> {
-        self.loans
-            .iter()
-            .find(|l| l.id() == id)
-            .ok_or(LibrisError::LoanNotFound(id))
+        self.loans.get(id)
+    }
+
+    /// One more than the highest loan ID in storage, so IDs stay unique
+    /// across runs.
+    fn next_loan_id(&self) -> LoanId {
+        let highest = self.loans.list().iter().map(|l| l.id().0).max();
+        LoanId(highest.map_or(1, |h| h.saturating_add(1)))
     }
 
     /// Lends a book to a member for `LOAN_DAYS` days.
     ///
-    /// Everything that can fail without changing state runs first, so a
-    /// failure never leaves a loan without a lent book.
+    /// Everything that can fail without writing runs first, so a failure
+    /// in the domain rules never leaves a loan without a lent book.
     ///
     /// ```
     /// use chrono::NaiveDate;
     /// use libris::domain::book::{Book, BookId};
     /// use libris::domain::member::{Member, MemberId};
-    /// use libris::repository::in_memory::{InMemoryBookRepository, InMemoryMemberRepository};
+    /// use libris::repository::in_memory::{
+    ///     InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
+    /// };
     /// use libris::service::library::LibraryService;
     ///
     /// let mut service = LibraryService::new(
     ///     InMemoryBookRepository::new(),
     ///     InMemoryMemberRepository::new(),
+    ///     InMemoryLoanRepository::new(),
     /// );
     /// let book = Book::builder()
     ///     .id(BookId(1))
@@ -101,33 +117,30 @@ impl<B: BookRepository, M: MemberRepository> LibraryService<B, M> {
         let due = today
             .checked_add_days(Days::new(LOAN_DAYS))
             .ok_or(LibrisError::DateOutOfRange)?;
-        let loan_id = LoanId(self.next_loan_id);
+        let loan_id = self.next_loan_id();
         let loan = Loan::new(loan_id, book_id, member_id, today, due)?;
 
-        self.books.get_mut(book_id)?.lend()?;
+        let mut book = self.books.get(book_id)?.clone();
+        book.lend()?;
 
-        self.next_loan_id += 1;
-        self.loans.push(loan);
+        self.books.update(book)?;
+        self.loans.add(loan)?;
         Ok(loan_id)
     }
 
     /// Records the return of a loan and makes the book available again.
     ///
-    /// The change is applied to a copy of the loan first. The stored loan
-    /// is replaced only after the book was returned too, so a failure in
-    /// either step leaves both unchanged.
+    /// Both changes are made on copies and checked against the domain
+    /// rules first. The repositories are written only after that, so a
+    /// rule failure in either step leaves both unchanged.
     pub fn return_book(&mut self, loan_id: LoanId, today: NaiveDate) -> Result<(), LibrisError> {
-        let index = self
-            .loans
-            .iter()
-            .position(|l| l.id() == loan_id)
-            .ok_or(LibrisError::LoanNotFound(loan_id))?;
+        let mut loan = self.loans.get(loan_id)?.clone();
+        loan.mark_returned(today)?;
+        let mut book = self.books.get(loan.book_id())?.clone();
+        book.return_book()?;
 
-        let mut updated = self.loans[index].clone();
-        updated.mark_returned(today)?;
-        self.books.get_mut(updated.book_id())?.return_book()?;
-
-        self.loans[index] = updated;
+        self.books.update(book)?;
+        self.loans.update(loan)?;
         Ok(())
     }
 }
@@ -135,9 +148,12 @@ impl<B: BookRepository, M: MemberRepository> LibraryService<B, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::in_memory::{InMemoryBookRepository, InMemoryMemberRepository};
+    use crate::repository::in_memory::{
+        InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
+    };
 
-    type TestService = LibraryService<InMemoryBookRepository, InMemoryMemberRepository>;
+    type TestService =
+        LibraryService<InMemoryBookRepository, InMemoryMemberRepository, InMemoryLoanRepository>;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -147,6 +163,7 @@ mod tests {
         let mut s = LibraryService::new(
             InMemoryBookRepository::new(),
             InMemoryMemberRepository::new(),
+            InMemoryLoanRepository::new(),
         );
         let book = Book::builder()
             .id(BookId(1))
@@ -276,7 +293,9 @@ mod tests {
             .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
         // The book was lost while on loan, so returning it must fail.
-        s.books.get_mut(BookId(1)).unwrap().mark_lost();
+        let mut lost = s.books.get(BookId(1)).unwrap().clone();
+        lost.mark_lost();
+        s.books.update(lost).unwrap();
         assert_eq!(
             s.return_book(id, date(2026, 1, 5)),
             Err(LibrisError::BookLost)

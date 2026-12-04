@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
-use super::{BookRepository, MemberRepository};
+use super::{BookRepository, LoanRepository, MemberRepository};
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
+use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 
 /// Keeps books in a `HashMap` in memory. Data is lost when the program exits.
@@ -31,8 +32,15 @@ impl BookRepository for InMemoryBookRepository {
         self.books.get(&id).ok_or(LibrisError::BookNotFound(id))
     }
 
-    fn get_mut(&mut self, id: BookId) -> Result<&mut Book, LibrisError> {
-        self.books.get_mut(&id).ok_or(LibrisError::BookNotFound(id))
+    fn update(&mut self, book: Book) -> Result<(), LibrisError> {
+        let id = book.id();
+        match self.books.get_mut(&id) {
+            Some(slot) => {
+                *slot = book;
+                Ok(())
+            }
+            None => Err(LibrisError::BookNotFound(id)),
+        }
     }
 
     fn remove(&mut self, id: BookId) -> Result<Book, LibrisError> {
@@ -72,10 +80,15 @@ impl MemberRepository for InMemoryMemberRepository {
         self.members.get(&id).ok_or(LibrisError::MemberNotFound(id))
     }
 
-    fn get_mut(&mut self, id: MemberId) -> Result<&mut Member, LibrisError> {
-        self.members
-            .get_mut(&id)
-            .ok_or(LibrisError::MemberNotFound(id))
+    fn update(&mut self, member: Member) -> Result<(), LibrisError> {
+        let id = member.id();
+        match self.members.get_mut(&id) {
+            Some(slot) => {
+                *slot = member;
+                Ok(())
+            }
+            None => Err(LibrisError::MemberNotFound(id)),
+        }
     }
 
     fn remove(&mut self, id: MemberId) -> Result<Member, LibrisError> {
@@ -88,6 +101,50 @@ impl MemberRepository for InMemoryMemberRepository {
         let mut members: Vec<&Member> = self.members.values().collect();
         members.sort_by_key(|m| m.id().0);
         members
+    }
+}
+
+/// Keeps loans in a `HashMap` in memory. Data is lost when the program exits.
+#[derive(Debug, Default)]
+pub struct InMemoryLoanRepository {
+    loans: HashMap<LoanId, Loan>,
+}
+
+impl InMemoryLoanRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl LoanRepository for InMemoryLoanRepository {
+    fn add(&mut self, loan: Loan) -> Result<(), LibrisError> {
+        let id = loan.id();
+        if self.loans.contains_key(&id) {
+            return Err(LibrisError::DuplicateLoan(id));
+        }
+        self.loans.insert(id, loan);
+        Ok(())
+    }
+
+    fn get(&self, id: LoanId) -> Result<&Loan, LibrisError> {
+        self.loans.get(&id).ok_or(LibrisError::LoanNotFound(id))
+    }
+
+    fn update(&mut self, loan: Loan) -> Result<(), LibrisError> {
+        let id = loan.id();
+        match self.loans.get_mut(&id) {
+            Some(slot) => {
+                *slot = loan;
+                Ok(())
+            }
+            None => Err(LibrisError::LoanNotFound(id)),
+        }
+    }
+
+    fn list(&self) -> Vec<&Loan> {
+        let mut loans: Vec<&Loan> = self.loans.values().collect();
+        loans.sort_by_key(|l| l.id().0);
+        loans
     }
 }
 
@@ -137,12 +194,21 @@ mod tests {
     }
 
     #[test]
-    fn get_mut_missing_member_fails() {
+    fn update_missing_member_fails() {
         let mut repo = InMemoryMemberRepository::new();
         assert_eq!(
-            repo.get_mut(MemberId(9)),
+            repo.update(member(9)),
             Err(LibrisError::MemberNotFound(MemberId(9)))
         );
+    }
+
+    #[test]
+    fn update_replaces_stored_member() {
+        let mut repo = InMemoryMemberRepository::new();
+        repo.add(member(1)).unwrap();
+        let replacement = Member::new(MemberId(1), "Alicia", "alicia@example.com").unwrap();
+        repo.update(replacement).unwrap();
+        assert_eq!(repo.get(MemberId(1)).unwrap().name(), "Alicia");
     }
 
     #[test]
@@ -193,11 +259,22 @@ mod tests {
     }
 
     #[test]
-    fn get_mut_changes_stored_book() {
+    fn update_replaces_stored_book() {
         let mut repo = InMemoryBookRepository::new();
         repo.add(book(1)).unwrap();
-        repo.get_mut(BookId(1)).unwrap().lend().unwrap();
+        let mut changed = repo.get(BookId(1)).unwrap().clone();
+        changed.lend().unwrap();
+        repo.update(changed).unwrap();
         assert!(!repo.get(BookId(1)).unwrap().is_available());
+    }
+
+    #[test]
+    fn update_missing_book_fails() {
+        let mut repo = InMemoryBookRepository::new();
+        assert_eq!(
+            repo.update(book(9)),
+            Err(LibrisError::BookNotFound(BookId(9)))
+        );
     }
 
     #[test]
@@ -218,6 +295,68 @@ mod tests {
         repo.add(book(1)).unwrap();
         repo.add(book(2)).unwrap();
         let ids: Vec<u32> = repo.list().iter().map(|b| b.id().0).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    fn loan(id: u32) -> Loan {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        Loan::new(LoanId(id), BookId(1), MemberId(1), start, due).unwrap()
+    }
+
+    #[test]
+    fn add_then_get_loan() {
+        let mut repo = InMemoryLoanRepository::new();
+        repo.add(loan(1)).unwrap();
+        assert_eq!(repo.get(LoanId(1)).unwrap().book_id(), BookId(1));
+    }
+
+    #[test]
+    fn add_duplicate_loan_fails() {
+        let mut repo = InMemoryLoanRepository::new();
+        repo.add(loan(1)).unwrap();
+        assert_eq!(
+            repo.add(loan(1)),
+            Err(LibrisError::DuplicateLoan(LoanId(1)))
+        );
+    }
+
+    #[test]
+    fn get_missing_loan_fails() {
+        let repo = InMemoryLoanRepository::new();
+        assert_eq!(
+            repo.get(LoanId(9)),
+            Err(LibrisError::LoanNotFound(LoanId(9)))
+        );
+    }
+
+    #[test]
+    fn update_replaces_stored_loan() {
+        let mut repo = InMemoryLoanRepository::new();
+        repo.add(loan(1)).unwrap();
+        let mut changed = repo.get(LoanId(1)).unwrap().clone();
+        let returned = chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        changed.mark_returned(returned).unwrap();
+        repo.update(changed).unwrap();
+        assert!(repo.get(LoanId(1)).unwrap().is_returned());
+    }
+
+    #[test]
+    fn update_missing_loan_fails() {
+        let mut repo = InMemoryLoanRepository::new();
+        assert_eq!(
+            repo.update(loan(9)),
+            Err(LibrisError::LoanNotFound(LoanId(9)))
+        );
+    }
+
+    #[test]
+    fn list_loans_sorted_by_id() {
+        let mut repo = InMemoryLoanRepository::new();
+        repo.add(loan(3)).unwrap();
+        repo.add(loan(1)).unwrap();
+        repo.add(loan(2)).unwrap();
+        let ids: Vec<u32> = repo.list().iter().map(|l| l.id().0).collect();
         assert_eq!(ids, vec![1, 2, 3]);
     }
 }

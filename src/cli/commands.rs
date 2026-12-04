@@ -3,7 +3,7 @@ use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
-use libris::repository::{BookRepository, MemberRepository};
+use libris::repository::{BookRepository, LoanRepository, MemberRepository};
 use libris::service::library::LibraryService;
 
 use super::Command;
@@ -13,11 +13,16 @@ use super::Command;
 /// It returns the text instead of printing it, so tests can check it
 /// and `main` decides where it goes. `today` is passed in because the
 /// CLI is the layer that reads the clock; the service never does.
-pub fn execute<B: BookRepository, M: MemberRepository>(
-    service: &mut LibraryService<B, M>,
+pub fn execute<B, M, L>(
+    service: &mut LibraryService<B, M, L>,
     command: Command,
     today: NaiveDate,
-) -> Result<String, LibrisError> {
+) -> Result<String, LibrisError>
+where
+    B: BookRepository,
+    M: MemberRepository,
+    L: LoanRepository,
+{
     match command {
         Command::AddBook {
             id,
@@ -80,14 +85,18 @@ pub fn execute<B: BookRepository, M: MemberRepository>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libris::repository::in_memory::{InMemoryBookRepository, InMemoryMemberRepository};
+    use libris::repository::in_memory::{
+        InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
+    };
 
-    type TestService = LibraryService<InMemoryBookRepository, InMemoryMemberRepository>;
+    type TestService =
+        LibraryService<InMemoryBookRepository, InMemoryMemberRepository, InMemoryLoanRepository>;
 
     fn service() -> TestService {
         LibraryService::new(
             InMemoryBookRepository::new(),
             InMemoryMemberRepository::new(),
+            InMemoryLoanRepository::new(),
         )
     }
 
