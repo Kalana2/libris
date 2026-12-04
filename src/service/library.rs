@@ -36,8 +36,25 @@ impl<B: BookRepository, M: MemberRepository> LibraryService<B, M> {
         self.members.add(member)
     }
 
+    /// All books, ordered by ID.
+    pub fn list_books(&self) -> Vec<&Book> {
+        self.books.list()
+    }
+
+    /// All members, ordered by ID.
+    pub fn list_members(&self) -> Vec<&Member> {
+        self.members.list()
+    }
+
     pub fn loans(&self) -> &[Loan] {
         &self.loans
+    }
+
+    pub fn get_loan(&self, id: LoanId) -> Result<&Loan, LibrisError> {
+        self.loans
+            .iter()
+            .find(|l| l.id() == id)
+            .ok_or(LibrisError::LoanNotFound(id))
     }
 
     /// Lends a book to a member for `LOAN_DAYS` days.
@@ -143,6 +160,33 @@ mod tests {
         s.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
             .unwrap();
         s
+    }
+
+    #[test]
+    fn list_books_returns_added_books() {
+        let s = service();
+        assert_eq!(s.list_books().len(), 1);
+        assert_eq!(s.list_books()[0].id(), BookId(1));
+    }
+
+    #[test]
+    fn list_members_returns_added_members() {
+        let s = service();
+        assert_eq!(s.list_members().len(), 1);
+        assert_eq!(s.list_members()[0].id(), MemberId(1));
+    }
+
+    #[test]
+    fn get_loan_finds_loan_or_fails() {
+        let mut s = service();
+        let id = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        assert_eq!(s.get_loan(id).unwrap().book_id(), BookId(1));
+        assert_eq!(
+            s.get_loan(LoanId(9)),
+            Err(LibrisError::LoanNotFound(LoanId(9)))
+        );
     }
 
     #[test]

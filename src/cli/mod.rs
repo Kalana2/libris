@@ -1,0 +1,193 @@
+pub mod commands;
+
+use chrono::NaiveDate;
+use clap::{Parser, Subcommand};
+
+/// Libris: a small library manager.
+#[derive(Debug, Parser)]
+#[command(name = "libris", version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Everything the CLI can do.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Add a book to the library
+    AddBook {
+        #[arg(long)]
+        id: u32,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        author: String,
+        #[arg(long)]
+        year: u16,
+        #[arg(long)]
+        pages: u16,
+    },
+    /// List all books
+    ListBooks,
+    /// Register a member
+    AddMember {
+        #[arg(long)]
+        id: u32,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        email: String,
+    },
+    /// List all members
+    ListMembers,
+    /// Lend a book to a member
+    Lend {
+        /// ID of the book to lend
+        #[arg(long)]
+        book: u32,
+        /// ID of the member borrowing it
+        #[arg(long)]
+        member: u32,
+        /// Loan date as YYYY-MM-DD (defaults to today)
+        #[arg(long)]
+        date: Option<NaiveDate>,
+    },
+    /// Return a loaned book
+    Return {
+        /// ID of the loan
+        #[arg(long)]
+        loan: u32,
+        /// Return date as YYYY-MM-DD (defaults to today)
+        #[arg(long)]
+        date: Option<NaiveDate>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_add_book() {
+        let cli = Cli::try_parse_from([
+            "libris",
+            "add-book",
+            "--id",
+            "1",
+            "--title",
+            "Dune",
+            "--author",
+            "Frank Herbert",
+            "--year",
+            "1965",
+            "--pages",
+            "412",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::AddBook {
+                id: 1,
+                year: 1965,
+                pages: 412,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_list_commands() {
+        let cli = Cli::try_parse_from(["libris", "list-books"]).unwrap();
+        assert!(matches!(cli.command, Command::ListBooks));
+        let cli = Cli::try_parse_from(["libris", "list-members"]).unwrap();
+        assert!(matches!(cli.command, Command::ListMembers));
+    }
+
+    #[test]
+    fn parses_add_member() {
+        let cli = Cli::try_parse_from([
+            "libris",
+            "add-member",
+            "--id",
+            "2",
+            "--name",
+            "Alice",
+            "--email",
+            "alice@example.com",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::AddMember { id: 2, .. }));
+    }
+
+    #[test]
+    fn lend_date_is_optional() {
+        let cli = Cli::try_parse_from(["libris", "lend", "--book", "1", "--member", "2"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Lend {
+                book: 1,
+                member: 2,
+                date: None
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_lend_with_date() {
+        let cli = Cli::try_parse_from([
+            "libris",
+            "lend",
+            "--book",
+            "1",
+            "--member",
+            "2",
+            "--date",
+            "2026-01-01",
+        ])
+        .unwrap();
+        let expected = NaiveDate::from_ymd_opt(2026, 1, 1);
+        assert!(matches!(cli.command, Command::Lend { date, .. } if date == expected));
+    }
+
+    #[test]
+    fn parses_return() {
+        let cli = Cli::try_parse_from(["libris", "return", "--loan", "3"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Return {
+                loan: 3,
+                date: None
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_date() {
+        for bad in ["01/01/2026", "2026-13-40", "tomorrow"] {
+            let result = Cli::try_parse_from([
+                "libris", "lend", "--book", "1", "--member", "2", "--date", bad,
+            ]);
+            assert!(result.is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_non_numeric_year() {
+        let result = Cli::try_parse_from([
+            "libris", "add-book", "--id", "1", "--title", "Dune", "--author", "A", "--year",
+            "nineteen", "--pages", "1",
+        ]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_missing_flag() {
+        assert!(Cli::try_parse_from(["libris", "add-book", "--id", "1"]).is_err());
+    }
+}
