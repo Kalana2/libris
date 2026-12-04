@@ -1,4 +1,5 @@
 pub mod in_memory;
+pub mod json;
 
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;

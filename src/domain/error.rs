@@ -47,6 +47,10 @@ pub enum LibrisError {
     #[error("loan {0} already exists")]
     DuplicateLoan(LoanId),
 
+    // Storage
+    #[error("storage error: {0}")]
+    Storage(String),
+
     // Service
     #[error("loan {0} not found")]
     LoanNotFound(LoanId),
