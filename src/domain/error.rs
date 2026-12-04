@@ -1,5 +1,9 @@
 use thiserror::Error;
 
+use super::book::BookId;
+use super::loan::LoanId;
+use super::member::MemberId;
+
 /// Every error Libris can return.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LibrisError {
@@ -30,4 +34,20 @@ pub enum LibrisError {
     ReturnBeforeLoan,
     #[error("loan is already returned")]
     LoanAlreadyReturned,
+
+    // Repository
+    #[error("book {0} not found")]
+    BookNotFound(BookId),
+    #[error("book {0} already exists")]
+    DuplicateBook(BookId),
+    #[error("member {0} not found")]
+    MemberNotFound(MemberId),
+    #[error("member {0} already exists")]
+    DuplicateMember(MemberId),
+
+    // Service
+    #[error("loan {0} not found")]
+    LoanNotFound(LoanId),
+    #[error("date is out of range")]
+    DateOutOfRange,
 }

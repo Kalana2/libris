@@ -1,0 +1,219 @@
+use chrono::{Days, NaiveDate};
+
+use crate::domain::book::{Book, BookId};
+use crate::domain::error::LibrisError;
+use crate::domain::loan::{Loan, LoanId};
+use crate::domain::member::{Member, MemberId};
+use crate::repository::{BookRepository, MemberRepository};
+
+/// How long a loan lasts, in days.
+const LOAN_DAYS: u64 = 14;
+
+/// Use cases of the library. Generic over the storage, so it works with
+/// any `BookRepository` and `MemberRepository`.
+pub struct LibraryService<B: BookRepository, M: MemberRepository> {
+    books: B,
+    members: M,
+    loans: Vec<Loan>,
+    next_loan_id: u32,
+}
+
+impl<B: BookRepository, M: MemberRepository> LibraryService<B, M> {
+    pub fn new(books: B, members: M) -> Self {
+        Self {
+            books,
+            members,
+            loans: Vec::new(),
+            next_loan_id: 1,
+        }
+    }
+
+    pub fn add_book(&mut self, book: Book) -> Result<(), LibrisError> {
+        self.books.add(book)
+    }
+
+    pub fn add_member(&mut self, member: Member) -> Result<(), LibrisError> {
+        self.members.add(member)
+    }
+
+    pub fn loans(&self) -> &[Loan] {
+        &self.loans
+    }
+
+    /// Lends a book to a member for `LOAN_DAYS` days.
+    ///
+    /// Everything that can fail without changing state runs first, so a
+    /// failure never leaves a loan without a lent book.
+    pub fn lend_book(
+        &mut self,
+        book_id: BookId,
+        member_id: MemberId,
+        today: NaiveDate,
+    ) -> Result<LoanId, LibrisError> {
+        self.members.get(member_id)?;
+
+        let due = today
+            .checked_add_days(Days::new(LOAN_DAYS))
+            .ok_or(LibrisError::DateOutOfRange)?;
+        let loan_id = LoanId(self.next_loan_id);
+        let loan = Loan::new(loan_id, book_id, member_id, today, due)?;
+
+        self.books.get_mut(book_id)?.lend()?;
+
+        self.next_loan_id += 1;
+        self.loans.push(loan);
+        Ok(loan_id)
+    }
+
+    /// Records the return of a loan and makes the book available again.
+    ///
+    /// The change is applied to a copy of the loan first. The stored loan
+    /// is replaced only after the book was returned too, so a failure in
+    /// either step leaves both unchanged.
+    pub fn return_book(&mut self, loan_id: LoanId, today: NaiveDate) -> Result<(), LibrisError> {
+        let index = self
+            .loans
+            .iter()
+            .position(|l| l.id() == loan_id)
+            .ok_or(LibrisError::LoanNotFound(loan_id))?;
+
+        let mut updated = self.loans[index].clone();
+        updated.mark_returned(today)?;
+        self.books.get_mut(updated.book_id())?.return_book()?;
+
+        self.loans[index] = updated;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::in_memory::{InMemoryBookRepository, InMemoryMemberRepository};
+
+    type TestService = LibraryService<InMemoryBookRepository, InMemoryMemberRepository>;
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    fn service() -> TestService {
+        let mut s = LibraryService::new(
+            InMemoryBookRepository::new(),
+            InMemoryMemberRepository::new(),
+        );
+        s.add_book(Book::new(BookId(1), "Dune", "Frank Herbert", 1965, 412))
+            .unwrap();
+        s.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
+            .unwrap();
+        s
+    }
+
+    #[test]
+    fn lend_book_creates_a_loan() {
+        let mut s = service();
+        let id = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        assert_eq!(id, LoanId(1));
+        assert_eq!(s.loans().len(), 1);
+        assert_eq!(s.loans()[0].due_date(), date(2026, 1, 15));
+    }
+
+    #[test]
+    fn lend_unknown_member_fails() {
+        let mut s = service();
+        assert_eq!(
+            s.lend_book(BookId(1), MemberId(9), date(2026, 1, 1)),
+            Err(LibrisError::MemberNotFound(MemberId(9)))
+        );
+        assert!(s.loans().is_empty());
+    }
+
+    #[test]
+    fn lend_unknown_book_fails() {
+        let mut s = service();
+        assert_eq!(
+            s.lend_book(BookId(9), MemberId(1), date(2026, 1, 1)),
+            Err(LibrisError::BookNotFound(BookId(9)))
+        );
+        assert!(s.loans().is_empty());
+    }
+
+    #[test]
+    fn cannot_lend_same_book_twice() {
+        let mut s = service();
+        s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        assert_eq!(
+            s.lend_book(BookId(1), MemberId(1), date(2026, 1, 2)),
+            Err(LibrisError::BookAlreadyBorrowed)
+        );
+        assert_eq!(s.loans().len(), 1);
+    }
+
+    #[test]
+    fn return_book_closes_loan_and_frees_book() {
+        let mut s = service();
+        let id = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        assert_eq!(s.return_book(id, date(2026, 1, 5)), Ok(()));
+        assert_eq!(s.loans()[0].return_date(), Some(date(2026, 1, 5)));
+        // The book can be lent again.
+        assert!(
+            s.lend_book(BookId(1), MemberId(1), date(2026, 1, 6))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn return_unknown_loan_fails() {
+        let mut s = service();
+        assert_eq!(
+            s.return_book(LoanId(9), date(2026, 1, 5)),
+            Err(LibrisError::LoanNotFound(LoanId(9)))
+        );
+    }
+
+    #[test]
+    fn cannot_return_twice() {
+        let mut s = service();
+        let id = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        s.return_book(id, date(2026, 1, 5)).unwrap();
+        assert_eq!(
+            s.return_book(id, date(2026, 1, 6)),
+            Err(LibrisError::LoanAlreadyReturned)
+        );
+    }
+
+    #[test]
+    fn failed_return_leaves_loan_open() {
+        let mut s = service();
+        let id = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        // The book was lost while on loan, so returning it must fail.
+        s.books.get_mut(BookId(1)).unwrap().mark_lost();
+        assert_eq!(
+            s.return_book(id, date(2026, 1, 5)),
+            Err(LibrisError::BookLost)
+        );
+        assert!(!s.loans()[0].is_returned());
+    }
+
+    #[test]
+    fn return_before_loan_date_fails_and_keeps_book_borrowed() {
+        let mut s = service();
+        let id = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 10))
+            .unwrap();
+        assert_eq!(
+            s.return_book(id, date(2026, 1, 1)),
+            Err(LibrisError::ReturnBeforeLoan)
+        );
+        assert!(!s.books.get(BookId(1)).unwrap().is_available());
+    }
+}

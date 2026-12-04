@@ -1,9 +1,14 @@
 mod domain;
+mod repository;
+mod service;
 
 use chrono::NaiveDate;
 use domain::book::{Book, BookId};
 use domain::loan::{Loan, LoanId};
 use domain::member::{Member, MemberId};
+use repository::in_memory::{InMemoryBookRepository, InMemoryMemberRepository};
+use repository::{BookRepository, MemberRepository};
+use service::library::LibraryService;
 
 fn main() {
     let mut book = Book::new(
@@ -38,12 +43,11 @@ fn main() {
     println!("status: {}", book.status());
 
     match Member::new(MemberId(1), "Alice", "alice@example.com") {
-        // NEW
         Ok(m) => println!("{m} (limit {})", m.borrow_limit()),
         Err(e) => println!("invalid member: {e}"),
     }
-    println!("{:?}", Member::new(MemberId(2), "", "bob@example.com")); // NEW
-    println!("{:?}", Member::new(MemberId(3), "Bob", "bob")); // NEW
+    println!("{:?}", Member::new(MemberId(2), "", "bob@example.com"));
+    println!("{:?}", Member::new(MemberId(3), "Bob", "bob"));
     println!("{:?}", Member::new(MemberId(5), "x".repeat(101), "x@y.z"));
 
     // getters still unused in main, so use them too:
@@ -85,4 +89,66 @@ fn main() {
         "{:?}",
         Loan::new(LoanId(2), BookId(1), MemberId(1), due, start)
     );
+
+    let mut repo = InMemoryBookRepository::new();
+    let _ = repo.add(Book::new(BookId(2), "Dune", "Frank Herbert", 1965, 412));
+    let _ = repo.add(Book::new(BookId(1), "Emma", "Jane Austen", 1815, 474));
+    println!("{:?}", repo.add(Book::new(BookId(1), "Dup", "X", 2000, 1))); // Err(DuplicateBook)
+    for b in repo.list() {
+        println!("{b}");
+    }
+    if let Ok(b) = repo.get_mut(BookId(1)) {
+        println!("lend: {:?}", b.lend());
+    }
+    println!("{:?}", repo.get(BookId(9)).map(|b| b.id()));
+    println!(
+        "{:?}",
+        repo.remove(BookId(2)).map(|b| b.title().to_string())
+    );
+
+    let mut members = InMemoryMemberRepository::new();
+    for (id, name, email) in [
+        (2, "Bob", "bob@example.com"),
+        (1, "Alice", "alice@example.com"),
+    ] {
+        match Member::new(MemberId(id), name, email) {
+            Ok(m) => println!("add: {:?}", members.add(m)),
+            Err(e) => println!("invalid member: {e}"),
+        }
+    }
+    if let Ok(m) = Member::new(MemberId(1), "Dup", "dup@example.com") {
+        println!("{:?}", members.add(m));
+    }
+    for m in members.list() {
+        println!("{m}");
+    }
+    if let Ok(m) = members.get_mut(MemberId(1)) {
+        println!("got {} for update", m.name());
+    }
+    println!("{:?}", members.get(MemberId(9)).map(|m| m.id()));
+    println!(
+        "{:?}",
+        members.remove(MemberId(2)).map(|m| m.name().to_string())
+    );
+
+    let mut service = LibraryService::new(
+        InMemoryBookRepository::new(),
+        InMemoryMemberRepository::new(),
+    );
+    let _ = service.add_book(Book::new(BookId(1), "Dune", "Frank Herbert", 1965, 412));
+    if let Ok(m) = Member::new(MemberId(1), "Alice", "alice@example.com") {
+        let _ = service.add_member(m);
+    }
+    let lent = service.lend_book(BookId(1), MemberId(1), today);
+    println!("{lent:?}");
+    println!("{:?}", service.lend_book(BookId(1), MemberId(1), today));
+    println!("{:?}", service.lend_book(BookId(9), MemberId(1), today));
+    for loan in service.loans() {
+        println!("loan {} due {}", loan.id(), loan.due_date());
+    }
+    if let Ok(id) = lent {
+        println!("return: {:?}", service.return_book(id, today));
+        println!("return again: {:?}", service.return_book(id, today));
+    }
+    println!("{:?}", service.return_book(LoanId(99), today));
 }

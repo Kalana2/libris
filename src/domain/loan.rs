@@ -1,3 +1,5 @@
+use std::fmt;
+
 use chrono::NaiveDate;
 
 use super::book::BookId;
@@ -7,6 +9,12 @@ use super::member::MemberId;
 /// A unique ID for a loan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LoanId(pub u32);
+
+impl fmt::Display for LoanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// A book lent to a member, with its due date and optional return date.
 #[derive(Debug, Clone, PartialEq)]
