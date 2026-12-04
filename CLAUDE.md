@@ -316,7 +316,7 @@ feat(domain): add BookStatus with lend/return rules
 | 9 | Builder for `Book` | Builder pattern, method chaining | ✅ Done |
 | 10 | `lib.rs` + integration tests | crate layout, `tests/` folder | ✅ Done |
 | 11 | CLI | `clap` derive, subcommands | ✅ Done |
-| 12 | JSON persistence | `serde`, file I/O, a second repository implementation | ⏳ |
+| 12 | JSON persistence | `serde`, file I/O, a second repository implementation | ✅ Done |
 | 13 | Overdue report + v1 polish | iterators, `filter`/`map`, README, tag `v1.0.0` | ⏳ |
 
 Update the **Status** column as lessons are completed.
