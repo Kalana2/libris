@@ -258,7 +258,7 @@ The method is called `lend`, not `borrow`, to avoid clashing with the standard `
 
 ### Known gotcha: dead code fails the build
 
-Clippy runs with `-D warnings`. In a binary crate, an unused `pub fn` or an enum variant that's never constructed triggers `dead_code` and **blocks the commit**. Until `lib.rs` exists (planned), use every new method or variant in `main.rs`, or in a test **and** in `main.rs`.
+Clippy runs with `-D warnings`. In a binary crate, an unused `pub fn` or an enum variant that's never constructed triggers `dead_code` and **blocks the commit**. Since Lesson 10, the code lives in a library crate (`src/lib.rs`), where `pub` items are part of the API and are never reported as dead. Only private items that are never used still fail the build.
 
 ---
 
@@ -314,7 +314,7 @@ feat(domain): add BookStatus with lend/return rules
 | 7 | Repository traits + in-memory implementation | traits, `HashMap`, Interface Segregation | ✅ Done |
 | 8 | `LibraryService` | generics, trait bounds, dependency injection | ✅ Done |
 | 9 | Builder for `Book` | Builder pattern, method chaining | ✅ Done |
-| 10 | `lib.rs` + integration tests | crate layout, `tests/` folder | ⏳ |
+| 10 | `lib.rs` + integration tests | crate layout, `tests/` folder | ✅ Done |
 | 11 | CLI | `clap` derive, subcommands | ⏳ |
 | 12 | JSON persistence | `serde`, file I/O, a second repository implementation | ⏳ |
 | 13 | Overdue report + v1 polish | iterators, `filter`/`map`, README, tag `v1.0.0` | ⏳ |
