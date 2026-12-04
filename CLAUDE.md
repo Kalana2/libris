@@ -313,7 +313,7 @@ feat(domain): add BookStatus with lend/return rules
 | 6 | `LibrisError` | custom error enum, `thiserror`, `?` operator | ✅ Done |
 | 7 | Repository traits + in-memory implementation | traits, `HashMap`, Interface Segregation | ✅ Done |
 | 8 | `LibraryService` | generics, trait bounds, dependency injection | ✅ Done |
-| 9 | Builder for `Book` | Builder pattern, method chaining | ⏳ |
+| 9 | Builder for `Book` | Builder pattern, method chaining | ✅ Done |
 | 10 | `lib.rs` + integration tests | crate layout, `tests/` folder | ⏳ |
 | 11 | CLI | `clap` derive, subcommands | ⏳ |
 | 12 | JSON persistence | `serde`, file I/O, a second repository implementation | ⏳ |
