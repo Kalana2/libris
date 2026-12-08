@@ -318,6 +318,16 @@ feat(domain): add Book entity with BookId newtype
 feat(domain): add BookStatus with lend/return rules
 ```
 
+### Branches and pull requests
+
+`master` always holds released, working code. Nobody commits to it directly.
+
+1. Start every piece of work on a branch from an up-to-date `master`: `git switch master && git pull && git switch -c <type>/<topic>`. Branch types match the commit types: `feat/http-api`, `fix/overdue-count`, `docs/readme`.
+2. Commit in small steps, one Conventional Commit per lesson or logical change, with the pre-commit hooks passing.
+3. Push the branch (`git push -u origin <branch>`) and open a pull request into `master` (`gh pr create`). The PR description says what changed, why, and how it was tested.
+4. Merge only through the PR, after review, then delete the branch. Use a merge commit so each lesson's commit stays visible in history.
+5. Never rewrite history that has been pushed (no force-push to `master`). Release by tagging `master` (`git tag -a vX.Y.Z`).
+
 ---
 
 ## 10. Roadmap (lessons)
