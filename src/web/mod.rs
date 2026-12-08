@@ -3,6 +3,7 @@
 
 mod dto;
 mod error;
+mod extract;
 mod handlers;
 
 use std::error::Error;
@@ -10,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{get, post};
 use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
 use libris::repository::{BookRepository, LoanRepository, MemberRepository};
 use libris::service::library::LibraryService;
@@ -52,15 +53,31 @@ where
     let state: AppState<B, M, L> = Arc::new(Mutex::new(service));
     Router::new()
         .route("/api/health", get(handlers::health))
-        .route("/api/books", get(handlers::list_books::<B, M, L>))
-        .route("/api/books/{id}", get(handlers::get_book::<B, M, L>))
-        .route("/api/members", get(handlers::list_members::<B, M, L>))
-        .route("/api/loans", get(handlers::list_loans::<B, M, L>))
+        .route(
+            "/api/books",
+            get(handlers::list_books::<B, M, L>).post(handlers::add_book::<B, M, L>),
+        )
+        .route(
+            "/api/books/{id}",
+            get(handlers::get_book::<B, M, L>).delete(handlers::remove_book::<B, M, L>),
+        )
+        .route(
+            "/api/members",
+            get(handlers::list_members::<B, M, L>).post(handlers::add_member::<B, M, L>),
+        )
+        .route(
+            "/api/loans",
+            get(handlers::list_loans::<B, M, L>).post(handlers::lend_book::<B, M, L>),
+        )
         .route(
             "/api/loans/overdue",
             get(handlers::overdue_loans::<B, M, L>),
         )
         .route("/api/loans/{id}", get(handlers::get_loan::<B, M, L>))
+        .route(
+            "/api/loans/{id}/return",
+            post(handlers::return_book::<B, M, L>),
+        )
         .with_state(state)
 }
 
@@ -76,7 +93,7 @@ mod tests {
     use libris::repository::in_memory::{
         InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
     };
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -110,12 +127,49 @@ mod tests {
         router(s)
     }
 
+    /// Sends one request through the router. `body` is sent as JSON.
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let request = Request::builder().method(method).uri(uri);
+        let request = match body {
+            Some(json) => request
+                .header("content-type", "application/json")
+                .body(Body::from(json.to_string())),
+            None => request.body(Body::empty()),
+        };
+        let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
     async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
-        let response = app
-            .clone()
-            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-            .await
+        send(app, "GET", uri, None).await
+    }
+
+    async fn post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+        send(app, "POST", uri, Some(body)).await
+    }
+
+    /// Sends a raw body with the given content type, for malformed-input tests.
+    async fn post_raw(
+        app: &Router,
+        uri: &str,
+        content_type: &str,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let request = Request::post(uri)
+            .header("content-type", content_type)
+            .body(Body::from(body.to_string()))
             .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (
@@ -212,5 +266,155 @@ mod tests {
     async fn malformed_date_is_400() {
         let (status, _) = get(&app(), "/api/loans/overdue?date=tomorrow").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // ---------------- Writes
+
+    fn new_book(id: u32) -> Value {
+        json!({ "id": id, "title": "Clean Code", "author": "Robert C. Martin", "year": 2008, "pages": 464 })
+    }
+
+    #[tokio::test]
+    async fn add_book_returns_201_and_the_book_is_listed() {
+        let app = app();
+        let (status, body) = post(&app, "/api/books", new_book(3)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["title"], "Clean Code");
+        assert_eq!(body["status"], "available");
+        let (_, list) = get(&app, "/api/books").await;
+        assert_eq!(list.as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn add_book_with_taken_id_is_409() {
+        let (status, body) = post(&app(), "/api/books", new_book(1)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "duplicate_book");
+    }
+
+    #[tokio::test]
+    async fn add_book_runs_the_builder_rules() {
+        let app = app();
+        let mut zero_pages = new_book(3);
+        zero_pages["pages"] = json!(0);
+        let (status, body) = post(&app, "/api/books", zero_pages).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "invalid_pages");
+
+        let mut blank_title = new_book(3);
+        blank_title["title"] = json!("   ");
+        let (status, body) = post(&app, "/api/books", blank_title).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "missing_field");
+    }
+
+    #[tokio::test]
+    async fn bad_json_bodies_get_json_errors() {
+        let app = app();
+        let (status, body) = post_raw(&app, "/api/books", "application/json", "{ not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_json");
+
+        let (status, body) = post(&app, "/api/books", json!({ "id": 3, "title": "X" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "invalid_json");
+
+        let mut typo = new_book(3);
+        typo["titel"] = json!("oops");
+        let (status, _) = post(&app, "/api/books", typo).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (status, body) = post_raw(&app, "/api/books", "text/plain", "hello").await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(body["error"], "invalid_json");
+    }
+
+    #[tokio::test]
+    async fn remove_book_is_204_then_404() {
+        let app = app();
+        let (status, _) = send(&app, "DELETE", "/api/books/2", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(&app, "DELETE", "/api/books/2", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cannot_remove_a_book_on_loan() {
+        let (status, body) = send(&app(), "DELETE", "/api/books/1", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "book_still_borrowed");
+    }
+
+    #[tokio::test]
+    async fn add_member_returns_201_or_422() {
+        let app = app();
+        let (status, body) = post(
+            &app,
+            "/api/members",
+            json!({ "id": 2, "name": "Nimal", "email": "nimal@example.com" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["name"], "Nimal");
+        let (status, body) = post(
+            &app,
+            "/api/members",
+            json!({ "id": 3, "name": "Bad", "email": "nope" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], "invalid_email");
+    }
+
+    #[tokio::test]
+    async fn lend_returns_201_with_due_date() {
+        let app = app();
+        let (status, body) = post(
+            &app,
+            "/api/loans",
+            json!({ "book_id": 2, "member_id": 1, "date": "2026-03-01" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["id"], 2);
+        assert_eq!(body["due_date"], "2026-03-15");
+        let (_, book) = get(&app, "/api/books/2").await;
+        assert_eq!(book["status"], "borrowed");
+    }
+
+    #[tokio::test]
+    async fn lend_errors_map_to_404_and_409() {
+        let app = app();
+        let (status, body) =
+            post(&app, "/api/loans", json!({ "book_id": 1, "member_id": 1 })).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "book_already_borrowed");
+        let (status, body) =
+            post(&app, "/api/loans", json!({ "book_id": 2, "member_id": 9 })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "member_not_found");
+    }
+
+    #[tokio::test]
+    async fn return_closes_the_loan_once() {
+        let app = app();
+        let (status, body) =
+            post(&app, "/api/loans/1/return", json!({ "date": "2026-01-10" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["return_date"], "2026-01-10");
+        let (_, book) = get(&app, "/api/books/1").await;
+        assert_eq!(book["status"], "available");
+
+        let (status, body) = post(&app, "/api/loans/1/return", json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "loan_already_returned");
+    }
+
+    #[tokio::test]
+    async fn return_without_date_uses_today() {
+        let (status, body) = post(&app(), "/api/loans/1/return", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let today = chrono::Local::now().date_naive().to_string();
+        assert_eq!(body["return_date"], today);
     }
 }

@@ -2,39 +2,61 @@
 //! body such as `{"error": "book_not_found", "message": "book 9 not found"}`.
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use libris::LibrisError;
 use serde_json::json;
 
-/// A library error on its way to becoming a response.
+/// Everything that can go wrong while handling a request.
 ///
 /// Rust only allows implementing a trait for a type if the trait or the type
 /// belongs to this crate (the orphan rule). `IntoResponse` is axum's and
-/// `LibrisError` is the library's, so the web layer wraps the error in its
-/// own newtype and implements the trait for that.
+/// `LibrisError` is the library's, so the web layer has its own error type
+/// and implements the trait for that.
 #[derive(Debug)]
-pub struct ApiError(LibrisError);
+pub enum ApiError {
+    /// A lookup or business rule in the library failed.
+    Library(LibrisError),
+    /// The request body was not the JSON this endpoint expects.
+    InvalidJson(JsonRejection),
+}
 
 /// Lets handlers use `?` on any `Result<_, LibrisError>`.
 impl From<LibrisError> for ApiError {
     fn from(error: LibrisError) -> Self {
-        Self(error)
+        Self::Library(error)
+    }
+}
+
+/// Lets `AppJson` turn a rejected body into an `ApiError`.
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::InvalidJson(rejection)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        // Storage details (paths, I/O messages) are for the server log, not
-        // for clients.
-        let message = if let LibrisError::Storage(detail) = &self.0 {
-            eprintln!("storage error: {detail}");
-            "internal storage error".to_string()
-        } else {
-            self.0.to_string()
+        let (status, code, message) = match self {
+            Self::Library(error) => {
+                // Storage details (paths, I/O messages) are for the server
+                // log, not for clients.
+                let message = if let LibrisError::Storage(detail) = &error {
+                    eprintln!("storage error: {detail}");
+                    "internal storage error".to_string()
+                } else {
+                    error.to_string()
+                };
+                (status(&error), code(&error), message)
+            }
+            // axum already picks the right status: 400 for broken JSON, 415
+            // for a missing JSON content type, 422 for wrong or missing fields.
+            Self::InvalidJson(rejection) => {
+                (rejection.status(), "invalid_json", rejection.body_text())
+            }
         };
-        let body = Json(json!({ "error": code(&self.0), "message": message }));
-        (status(&self.0), body).into_response()
+        (status, Json(json!({ "error": code, "message": message }))).into_response()
     }
 }
 
