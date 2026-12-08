@@ -51,6 +51,11 @@ where
         self.books.list()
     }
 
+    /// One book by ID.
+    pub fn get_book(&self, id: BookId) -> Result<&Book, LibrisError> {
+        self.books.get(id)
+    }
+
     /// All members, ordered by ID.
     pub fn list_members(&self) -> Vec<&Member> {
         self.members.list()
@@ -458,5 +463,15 @@ mod tests {
 
         s.return_book(loan, date(2026, 1, 5)).unwrap();
         assert!(s.remove_book(BookId(1)).is_ok());
+    }
+
+    #[test]
+    fn get_book_returns_the_book_or_not_found() {
+        let s = service();
+        assert_eq!(s.get_book(BookId(1)).unwrap().title(), "Dune");
+        assert_eq!(
+            s.get_book(BookId(9)),
+            Err(LibrisError::BookNotFound(BookId(9)))
+        );
     }
 }

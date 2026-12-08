@@ -2,6 +2,7 @@
 //! requests into calls on the library and results into responses.
 
 mod dto;
+mod error;
 mod handlers;
 
 use std::error::Error;
@@ -52,12 +53,14 @@ where
     Router::new()
         .route("/api/health", get(handlers::health))
         .route("/api/books", get(handlers::list_books::<B, M, L>))
+        .route("/api/books/{id}", get(handlers::get_book::<B, M, L>))
         .route("/api/members", get(handlers::list_members::<B, M, L>))
         .route("/api/loans", get(handlers::list_loans::<B, M, L>))
         .route(
             "/api/loans/overdue",
             get(handlers::overdue_loans::<B, M, L>),
         )
+        .route("/api/loans/{id}", get(handlers::get_loan::<B, M, L>))
         .with_state(state)
 }
 
@@ -180,6 +183,29 @@ mod tests {
         assert_eq!(body[0]["days_overdue"], 17);
         let (_, body) = get(&app, "/api/loans/overdue?date=2026-01-15").await;
         assert_eq!(body.as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_book_or_a_json_404() {
+        let app = app();
+        let (status, body) = get(&app, "/api/books/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["title"], "Dune");
+        let (status, body) = get(&app, "/api/books/99").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "book_not_found");
+        assert_eq!(body["message"], "book 99 not found");
+    }
+
+    #[tokio::test]
+    async fn one_loan_or_a_json_404() {
+        let app = app();
+        let (status, body) = get(&app, "/api/loans/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["book_id"], 1);
+        let (status, body) = get(&app, "/api/loans/9").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "loan_not_found");
     }
 
     #[tokio::test]

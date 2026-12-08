@@ -4,8 +4,10 @@
 use std::sync::{MutexGuard, PoisonError};
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use chrono::NaiveDate;
+use libris::domain::book::BookId;
+use libris::domain::loan::LoanId;
 use libris::repository::{BookRepository, LoanRepository, MemberRepository};
 use libris::service::library::LibraryService;
 use serde::Deserialize;
@@ -13,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::AppState;
 use super::dto::{BookDto, LoanDto, MemberDto, OverdueDto};
+use super::error::ApiError;
 
 /// Locks the shared service.
 ///
@@ -61,6 +64,21 @@ where
     Json(books.into_iter().map(BookDto::from).collect())
 }
 
+/// `GET /api/books/{id}`
+pub async fn get_book<B, M, L>(
+    State(state): State<AppState<B, M, L>>,
+    Path(id): Path<u32>,
+) -> Result<Json<BookDto>, ApiError>
+where
+    B: BookRepository + Send + 'static,
+    M: MemberRepository + Send + 'static,
+    L: LoanRepository + Send + 'static,
+{
+    let service = lock(&state);
+    let book = service.get_book(BookId(id))?;
+    Ok(Json(BookDto::from(book)))
+}
+
 /// `GET /api/members`
 pub async fn list_members<B, M, L>(State(state): State<AppState<B, M, L>>) -> Json<Vec<MemberDto>>
 where
@@ -87,6 +105,21 @@ where
 {
     let service = lock(&state);
     Json(service.loans().into_iter().map(LoanDto::from).collect())
+}
+
+/// `GET /api/loans/{id}`
+pub async fn get_loan<B, M, L>(
+    State(state): State<AppState<B, M, L>>,
+    Path(id): Path<u32>,
+) -> Result<Json<LoanDto>, ApiError>
+where
+    B: BookRepository + Send + 'static,
+    M: MemberRepository + Send + 'static,
+    L: LoanRepository + Send + 'static,
+{
+    let service = lock(&state);
+    let loan = service.get_loan(LoanId(id))?;
+    Ok(Json(LoanDto::from(loan)))
 }
 
 #[derive(Debug, Deserialize)]
