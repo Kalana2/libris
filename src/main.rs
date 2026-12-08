@@ -1,13 +1,16 @@
 mod cli;
+mod web;
+
+use std::error::Error;
+use std::path::Path;
 
 use clap::Parser;
-use cli::{Cli, commands};
+use cli::{Cli, Command, TopCommand, commands};
 use libris::LibrisError;
 use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
 use libris::service::library::LibraryService;
 
-fn run(cli: Cli) -> Result<String, LibrisError> {
-    let Cli { data_dir, command } = cli;
+fn run_command(data_dir: &Path, command: Command) -> Result<String, LibrisError> {
     let mut service = LibraryService::new(
         JsonBookRepository::open(data_dir.join("books.json"))?,
         JsonMemberRepository::open(data_dir.join("members.json"))?,
@@ -17,12 +20,20 @@ fn run(cli: Cli) -> Result<String, LibrisError> {
     commands::execute(&mut service, command, today)
 }
 
-fn main() {
-    match run(Cli::parse()) {
-        Ok(output) => println!("{output}"),
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
+fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+    let Cli { data_dir, command } = cli;
+    match command {
+        TopCommand::Serve { port } => web::serve(&data_dir, port),
+        TopCommand::Library(command) => {
+            println!("{}", run_command(&data_dir, command)?);
+            Ok(())
         }
+    }
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
 }
