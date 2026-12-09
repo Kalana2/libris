@@ -148,18 +148,21 @@ export function BookDrawer({ bookId, onClose }: { bookId: number; onClose: () =>
         </div>
       )}
 
-      <div className="mt-5 flex flex-col gap-3">
-        {error && (
-          <Callout tone="danger" title="That didn't work">
-            {error}
-          </Callout>
-        )}
-        <StatusCallout
-          book={book}
-          openLoan={openLoan}
-          member={openLoan && memberById.get(openLoan.member_id)}
-        />
-      </div>
+      {/* Only when there is something to say: an empty box would leave a gap. */}
+      {(error || book.status !== 'available') && (
+        <div className="mt-5 flex flex-col gap-3">
+          {error && (
+            <Callout tone="danger" title="That didn't work">
+              {error}
+            </Callout>
+          )}
+          <StatusCallout
+            book={book}
+            openLoan={openLoan}
+            member={openLoan && memberById.get(openLoan.member_id)}
+          />
+        </div>
+      )}
 
       <section className="mt-6">
         <h3 className="mb-2.5 text-[13px] font-semibold">Details</h3>
