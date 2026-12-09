@@ -42,7 +42,7 @@ function NavItem({
   )
 }
 
-export function Sidebar() {
+export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const books = useBooks()
   const members = useMembers()
   const loans = useLoans()
@@ -63,9 +63,9 @@ export function Sidebar() {
 
       <button
         type="button"
-        disabled
-        title="Command menu: coming in Lesson 25"
-        className="flex items-center gap-2 rounded-md border border-line bg-surface px-2 py-1 text-[13px] text-fg-subtle"
+        onClick={onSearch}
+        aria-label="Search (⌘K)"
+        className="flex items-center gap-2 rounded-md border border-line bg-surface px-2 py-1 text-[13px] text-fg-subtle hover:border-line-strong hover:text-fg-muted"
       >
         <Search size={16} />
         <span className="flex-1 text-left">Search</span>
