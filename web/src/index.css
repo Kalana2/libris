@@ -1,0 +1,102 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+
+/* Dark mode follows a `dark` class on <html>, so the app can offer a toggle. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens, copied from the Figma "Libris v2 Light" and "Libris v2 Dark"
+ * collections. Components never use raw colors: they use these tokens, so a
+ * theme is just a different set of values.
+ */
+:root {
+  --bg-app: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f4f5;
+  --bg-hover: #f4f4f5;
+  --bg-selected: #eef2ff;
+  --bg-overlay: #09090b;
+  --border-default: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-tertiary: #a1a1aa;
+  --action-primary-bg: #18181b;
+  --action-primary-fg: #ffffff;
+  --accent-primary: #4f46e5;
+  --accent-subtle: #eef2ff;
+  --accent-text: #4338ca;
+  --success-bg: #ecfdf5;
+  --success-fg: #047857;
+  --warning-bg: #fffbeb;
+  --warning-fg: #b45309;
+  --danger-bg: #fef2f2;
+  --danger-fg: #b91c1c;
+  --neutral-bg: #f4f4f5;
+  --neutral-fg: #3f3f46;
+  color-scheme: light;
+}
+
+.dark {
+  --bg-app: #09090b;
+  --bg-surface: #111113;
+  --bg-subtle: #18181b;
+  --bg-hover: #1c1c20;
+  --bg-selected: #1e1b4b;
+  --bg-overlay: #000000;
+  --border-default: #27272a;
+  --border-strong: #3f3f46;
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-tertiary: #71717a;
+  --action-primary-bg: #fafafa;
+  --action-primary-fg: #09090b;
+  --accent-primary: #6366f1;
+  --accent-subtle: #1e1b4b;
+  --accent-text: #a5b4fc;
+  --success-bg: #052e1c;
+  --success-fg: #34d399;
+  --warning-bg: #2b1d05;
+  --warning-fg: #fbbf24;
+  --danger-bg: #2b0b0b;
+  --danger-fg: #f87171;
+  --neutral-bg: #27272a;
+  --neutral-fg: #d4d4d8;
+  color-scheme: dark;
+}
+
+/* Expose the tokens as Tailwind utilities: bg-surface, text-fg-muted, border-line, ... */
+@theme inline {
+  --color-app: var(--bg-app);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-hover: var(--bg-hover);
+  --color-selected: var(--bg-selected);
+  --color-overlay: var(--bg-overlay);
+  --color-line: var(--border-default);
+  --color-line-strong: var(--border-strong);
+  --color-fg: var(--text-primary);
+  --color-fg-muted: var(--text-secondary);
+  --color-fg-subtle: var(--text-tertiary);
+  --color-primary: var(--action-primary-bg);
+  --color-on-primary: var(--action-primary-fg);
+  --color-accent: var(--accent-primary);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-accent-fg: var(--accent-text);
+  --color-success-bg: var(--success-bg);
+  --color-success: var(--success-fg);
+  --color-warning-bg: var(--warning-bg);
+  --color-warning: var(--warning-fg);
+  --color-danger-bg: var(--danger-bg);
+  --color-danger: var(--danger-fg);
+  --color-neutral-bg: var(--neutral-bg);
+  --color-neutral: var(--neutral-fg);
+
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, monospace;
+}
+
+body {
+  @apply bg-app font-sans text-fg antialiased;
+}

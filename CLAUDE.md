@@ -10,7 +10,7 @@ Technical guide for working on **Libris** with Claude Code. Read this before mak
 
 - **Owner:** Kala (GitHub: `Kalana2`)
 - **Background:** comfortable with Python and C/C++, new to Rust
-- **Version target:** v1 (released as `v1.0.0`) is a CLI app with JSON file persistence. v1.1 adds an HTTP JSON API (`libris serve`) for a future web front end.
+- **Version target:** v1 (released as `v1.0.0`) is a CLI app with JSON file persistence. v1.1 adds an HTTP JSON API (`libris serve`). v1.2 adds a web UI (React + TypeScript in `web/`), served by `libris serve`.
 - **Later use:** in Phase 4 of the wider learning plan, Libris becomes `mcp-libris`, an MCP server an AI agent can call. Keep the domain and service layers independent of the CLI so they can be reused.
 
 ### v1 features
@@ -48,6 +48,11 @@ This is a **learning** repo. Follow these rules:
 | `clippy` | Linting (warnings are errors) |
 | `pre-commit` | Runs fmt, clippy and tests before every commit |
 | git | Version control with Conventional Commits |
+| Node 22 + npm | Front end tooling (`web/`) |
+| React 19 + TypeScript (strict) + Vite | Web UI |
+| Tailwind CSS | Styling, with the Figma v2 tokens as CSS variables (`web/src/index.css`) |
+| TanStack Query, React Router, cmdk, lucide-react | Server data, pages, ⌘K palette, icons |
+| oxlint, Prettier, Vitest + Testing Library | Lint, format, tests for `web/` |
 
 ### Commands
 
@@ -57,6 +62,12 @@ cargo test                    # run all tests
 cargo fmt --all               # format
 cargo clippy --all-targets -- -D warnings   # lint (same as the hook)
 pre-commit run --all-files    # run all hooks without committing
+
+cd web
+npm run dev                   # UI with reload on :5173 (needs `cargo run -- serve` for /api)
+npm run check                 # tsc + oxlint + prettier --check + vitest (same as the hook)
+npm run format                # format the front end
+npm run build                 # production build into web/dist, served by `libris serve`
 ```
 
 ### Pre-commit config (`.pre-commit-config.yaml`)
@@ -85,6 +96,8 @@ repos:
         pass_filenames: false
 ```
 
+A `web-check` hook runs `npm --prefix web run check` for changes under `web/`.
+
 `cargo fmt` **auto-formats** instead of only checking. If it changes files, the commit stops, and you run `git add .` and commit again.
 
 ---
@@ -106,7 +119,8 @@ CLI (cli/) or HTTP (web/)  →  Service  →  Repository (trait)  →  Domain
 | `repository/` | Storage behind a trait (`BookRepository`, and so on) | Contain business rules |
 | `service/` | Use cases that coordinate several entities ("lend book X to member Y") | Print or parse CLI input |
 | `main.rs` / `cli/` | Parse commands, call services, print results | Contain business rules |
-| `web/` | HTTP routes, JSON request/response shapes (DTOs), mapping `LibrisError` to status codes | Contain business rules; be used by `lib.rs` |
+| `src/web/` | HTTP routes, JSON request/response shapes (DTOs), mapping `LibrisError` to status codes, serving the built UI | Contain business rules; be used by `lib.rs` |
+| `web/` (front end) | Pages and components that call the HTTP API; derived display data in `web/src/lib/` | Contain business rules: hide impossible actions as a convenience, but let the server decide and show its message |
 
 ### Principles in use
 
@@ -160,14 +174,23 @@ libris/
 │   │   ├── mod.rs             # clap definitions (Cli, TopCommand, Command)
 │   │   └── commands.rs        # execute(): runs a command and returns the text
 │   └── web/                   # HTTP API (axum), in the binary only
-│       ├── mod.rs             # serve(), router(), shared AppState, CORS
+│       ├── mod.rs             # serve(), router() (/api + the built UI), AppState, CORS
 │       ├── handlers.rs        # one async fn per endpoint
 │       ├── dto.rs             # JSON response shapes
 │       ├── error.rs           # ApiError: LibrisError -> status + JSON body
 │       └── extract.rs         # AppJson / AppPath / AppQuery extractors
-└── tests/
-    ├── library_flow.rs        # integration test through the public API
-    └── persistence.rs         # data survives restarts
+├── tests/
+│   ├── library_flow.rs        # integration test through the public API
+│   └── persistence.rs         # data survives restarts
+└── web/                       # the web UI (React + TypeScript, Vite)
+    ├── package.json           # scripts: dev, build, check, format
+    └── src/
+        ├── api/               # typed fetch client (ApiError) and types mirroring dto.rs
+        ├── hooks/             # TanStack Query reads, mutations, theme, toasts, overlays
+        ├── lib/               # pure helpers for derived data (views, loan state, dates)
+        ├── components/        # AppShell, Sidebar, tables, drawer, dialogs, ⌘K palette
+        ├── pages/             # Dashboard, Books, Loans/Overdue, Members
+        └── test/              # test setup, renderApp() and a fake API (mockApi)
 ```
 
 ### Target (v1)
@@ -315,7 +338,7 @@ Clippy runs with `-D warnings`. In a binary crate, an unused `pub fn` or an enum
 | `docs` | documentation |
 | `chore` | tooling, config |
 
-Scopes: `domain`, `repo`, `service`, `cli`, `error`, `tooling`.
+Scopes: `domain`, `repo`, `service`, `cli`, `error`, `tooling`, `web` (the front end in `web/`).
 
 Examples:
 
@@ -360,6 +383,13 @@ feat(domain): add BookStatus with lend/return rules
 | 17 | Write endpoints | `Deserialize`, `deny_unknown_fields`, custom extractor | ✅ Done |
 | 18 | Lost / damaged / repair | closures (`impl FnOnce`), rules spanning entities | ✅ Done |
 | 19 | CORS + API docs | `tower-http` layers, consistent JSON errors, README | ✅ Done |
+| 20 | Front end scaffold + tokens | Vite, React, TypeScript types vs Rust types, Tailwind tokens, JSX | ✅ Done |
+| 21 | API client + app shell | `fetch`, `Promise` vs futures, `ApiError`, TanStack Query, routing | ✅ Done |
+| 22 | Books page | derived data, `useMemo`, debouncing, state in the URL | ✅ Done |
+| 23 | Book drawer + actions | mutations, cache invalidation, forms, focus management | ✅ Done |
+| 24 | Loans, Members, Dashboard | shared table parts, lend/return, pure rendering | ✅ Done |
+| 25 | ⌘K palette + bulk actions | context, cmdk, multi-select, partial failures | ✅ Done |
+| 26 | One binary | nested routers, static files with an `index.html` fallback | ✅ Done |
 
 Update the **Status** column as lessons are completed.
 

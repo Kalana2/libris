@@ -25,3 +25,9 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+      - id: web-check
+        name: web check (tsc, oxlint, vitest)
+        entry: npm --prefix web run check
+        language: system
+        files: ^web/
+        pass_filenames: false

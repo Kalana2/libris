@@ -25,6 +25,9 @@ pub enum TopCommand {
         /// Port to listen on (on 127.0.0.1)
         #[arg(long, default_value_t = 3000)]
         port: u16,
+        /// Built web front end to serve at / (from `npm run build` in web/)
+        #[arg(long, default_value = "web/dist")]
+        web_dir: PathBuf,
     },
     #[command(flatten)]
     Library(Command),
@@ -216,9 +219,11 @@ mod tests {
     #[test]
     fn parses_serve_with_default_and_custom_port() {
         let cli = Cli::try_parse_from(["libris", "serve"]).unwrap();
-        assert!(matches!(cli.command, TopCommand::Serve { port: 3000 }));
+        assert!(
+            matches!(cli.command, TopCommand::Serve { port: 3000, ref web_dir } if web_dir == &PathBuf::from("web/dist"))
+        );
         let cli = Cli::try_parse_from(["libris", "serve", "--port", "8080"]).unwrap();
-        assert!(matches!(cli.command, TopCommand::Serve { port: 8080 }));
+        assert!(matches!(cli.command, TopCommand::Serve { port: 8080, .. }));
     }
 
     #[test]
