@@ -85,6 +85,37 @@ where
 
     /// Removes a book. A book with an open loan cannot be removed.
     pub fn remove_book(&mut self, id: BookId) -> Result<Book, LibrisError> {
+        self.ensure_not_on_loan(id)?;
+        self.books.remove(id)
+    }
+
+    /// Marks a book as lost. A book on loan must be returned first, so its
+    /// loan can still be closed.
+    pub fn mark_book_lost(&mut self, id: BookId) -> Result<(), LibrisError> {
+        self.ensure_not_on_loan(id)?;
+        self.change_book(id, |book| {
+            book.mark_lost();
+            Ok(())
+        })
+    }
+
+    /// Marks a book as damaged. A book on loan must be returned first.
+    pub fn mark_book_damaged(&mut self, id: BookId) -> Result<(), LibrisError> {
+        self.ensure_not_on_loan(id)?;
+        self.change_book(id, |book| {
+            book.mark_damaged();
+            Ok(())
+        })
+    }
+
+    /// Repairs a damaged book, making it available again.
+    pub fn repair_book(&mut self, id: BookId) -> Result<(), LibrisError> {
+        self.change_book(id, Book::repair)
+    }
+
+    /// Fails with `BookNotFound` for an unknown book, or `BookStillBorrowed`
+    /// if the book has an open loan.
+    fn ensure_not_on_loan(&self, id: BookId) -> Result<(), LibrisError> {
         self.books.get(id)?;
         let on_loan = self
             .loans
@@ -94,7 +125,20 @@ where
         if on_loan {
             return Err(LibrisError::BookStillBorrowed(id));
         }
-        self.books.remove(id)
+        Ok(())
+    }
+
+    /// Applies `change` to a copy of the book and stores the copy only if
+    /// the change succeeded (the same get, clone, change, update steps as
+    /// `lend_book`).
+    fn change_book(
+        &mut self,
+        id: BookId,
+        change: impl FnOnce(&mut Book) -> Result<(), LibrisError>,
+    ) -> Result<(), LibrisError> {
+        let mut book = self.books.get(id)?.clone();
+        change(&mut book)?;
+        self.books.update(book)
     }
 
     /// Open loans past their due date with the number of days late,
@@ -195,6 +239,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::book::BookStatus;
     use crate::repository::in_memory::{
         InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
     };
@@ -473,5 +518,67 @@ mod tests {
             s.get_book(BookId(9)),
             Err(LibrisError::BookNotFound(BookId(9)))
         );
+    }
+
+    fn status(s: &TestService) -> BookStatus {
+        s.get_book(BookId(1)).unwrap().status()
+    }
+
+    #[test]
+    fn mark_lost_and_damaged_change_the_stored_status() {
+        let mut s = service();
+        s.mark_book_damaged(BookId(1)).unwrap();
+        assert_eq!(status(&s), BookStatus::Damaged);
+        s.mark_book_lost(BookId(1)).unwrap();
+        assert_eq!(status(&s), BookStatus::Lost);
+    }
+
+    #[test]
+    fn a_book_on_loan_must_be_returned_before_marking_it() {
+        let mut s = service();
+        let loan = s
+            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        assert_eq!(
+            s.mark_book_lost(BookId(1)),
+            Err(LibrisError::BookStillBorrowed(BookId(1)))
+        );
+        assert_eq!(
+            s.mark_book_damaged(BookId(1)),
+            Err(LibrisError::BookStillBorrowed(BookId(1)))
+        );
+        assert_eq!(status(&s), BookStatus::Borrowed);
+
+        s.return_book(loan, date(2026, 1, 5)).unwrap();
+        s.mark_book_damaged(BookId(1)).unwrap();
+        assert_eq!(status(&s), BookStatus::Damaged);
+    }
+
+    #[test]
+    fn repair_makes_a_damaged_book_available() {
+        let mut s = service();
+        s.mark_book_damaged(BookId(1)).unwrap();
+        s.repair_book(BookId(1)).unwrap();
+        assert_eq!(status(&s), BookStatus::Available);
+        assert!(
+            s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn only_a_damaged_book_can_be_repaired() {
+        let mut s = service();
+        assert_eq!(s.repair_book(BookId(1)), Err(LibrisError::BookNotDamaged));
+        assert_eq!(status(&s), BookStatus::Available);
+    }
+
+    #[test]
+    fn unknown_book_is_not_found_for_every_change() {
+        let mut s = service();
+        let missing = Err(LibrisError::BookNotFound(BookId(9)));
+        assert_eq!(s.mark_book_lost(BookId(9)), missing);
+        assert_eq!(s.mark_book_damaged(BookId(9)), missing);
+        assert_eq!(s.repair_book(BookId(9)), missing);
     }
 }

@@ -282,3 +282,48 @@ where
     let loan = service.get_loan(LoanId(id))?;
     Ok(Json(LoanDto::from(loan)))
 }
+
+/// `POST /api/books/{id}/lost`: 200 with the updated book.
+pub async fn mark_lost<B, M, L>(
+    State(state): State<AppState<B, M, L>>,
+    Path(id): Path<u32>,
+) -> Result<Json<BookDto>, ApiError>
+where
+    B: BookRepository + Send + 'static,
+    M: MemberRepository + Send + 'static,
+    L: LoanRepository + Send + 'static,
+{
+    let mut service = lock(&state);
+    service.mark_book_lost(BookId(id))?;
+    Ok(Json(BookDto::from(service.get_book(BookId(id))?)))
+}
+
+/// `POST /api/books/{id}/damaged`: 200 with the updated book.
+pub async fn mark_damaged<B, M, L>(
+    State(state): State<AppState<B, M, L>>,
+    Path(id): Path<u32>,
+) -> Result<Json<BookDto>, ApiError>
+where
+    B: BookRepository + Send + 'static,
+    M: MemberRepository + Send + 'static,
+    L: LoanRepository + Send + 'static,
+{
+    let mut service = lock(&state);
+    service.mark_book_damaged(BookId(id))?;
+    Ok(Json(BookDto::from(service.get_book(BookId(id))?)))
+}
+
+/// `POST /api/books/{id}/repair`: 200 with the updated book.
+pub async fn repair<B, M, L>(
+    State(state): State<AppState<B, M, L>>,
+    Path(id): Path<u32>,
+) -> Result<Json<BookDto>, ApiError>
+where
+    B: BookRepository + Send + 'static,
+    M: MemberRepository + Send + 'static,
+    L: LoanRepository + Send + 'static,
+{
+    let mut service = lock(&state);
+    service.repair_book(BookId(id))?;
+    Ok(Json(BookDto::from(service.get_book(BookId(id))?)))
+}

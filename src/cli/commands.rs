@@ -50,6 +50,18 @@ where
             let book = service.remove_book(BookId(id))?;
             Ok(format!("removed {book}"))
         }
+        Command::MarkLost { id } => {
+            service.mark_book_lost(BookId(id))?;
+            book_with_status(service, id)
+        }
+        Command::MarkDamaged { id } => {
+            service.mark_book_damaged(BookId(id))?;
+            book_with_status(service, id)
+        }
+        Command::Repair { id } => {
+            service.repair_book(BookId(id))?;
+            book_with_status(service, id)
+        }
         Command::AddMember { id, name, email } => {
             let member = Member::new(MemberId(id), name, email)?;
             let message = format!("added {member}");
@@ -109,6 +121,20 @@ fn book_lines(books: &[&Book], empty: &str) -> String {
         .map(|b| format!("{b} [{}]", b.status()))
         .collect();
     lines.join("\n")
+}
+
+/// One book as `[1] Dune by Frank Herbert (1965, 412 pages) [Lost]`.
+fn book_with_status<B, M, L>(
+    service: &LibraryService<B, M, L>,
+    id: u32,
+) -> Result<String, LibrisError>
+where
+    B: BookRepository,
+    M: MemberRepository,
+    L: LoanRepository,
+{
+    let book = service.get_book(BookId(id))?;
+    Ok(format!("{book} [{}]", book.status()))
 }
 
 #[cfg(test)]
@@ -410,6 +436,46 @@ mod tests {
         run(&mut s, lend).unwrap();
         assert_eq!(
             run(&mut s, Command::RemoveBook { id: 1 }),
+            Err(LibrisError::BookStillBorrowed(BookId(1)))
+        );
+    }
+
+    #[test]
+    fn damage_repair_and_loss_show_the_new_status() {
+        let mut s = stocked();
+        assert_eq!(
+            run(&mut s, Command::MarkDamaged { id: 1 }),
+            Ok("[1] Dune by Frank Herbert (1965, 412 pages) [Damaged]".to_string())
+        );
+        assert_eq!(
+            run(&mut s, Command::Repair { id: 1 }),
+            Ok("[1] Dune by Frank Herbert (1965, 412 pages) [Available]".to_string())
+        );
+        assert_eq!(
+            run(&mut s, Command::MarkLost { id: 1 }),
+            Ok("[1] Dune by Frank Herbert (1965, 412 pages) [Lost]".to_string())
+        );
+    }
+
+    #[test]
+    fn book_state_errors_are_passed_through() {
+        let mut s = stocked();
+        assert_eq!(
+            run(&mut s, Command::Repair { id: 1 }),
+            Err(LibrisError::BookNotDamaged)
+        );
+        assert_eq!(
+            run(&mut s, Command::MarkLost { id: 9 }),
+            Err(LibrisError::BookNotFound(BookId(9)))
+        );
+        let lend = Command::Lend {
+            book: 1,
+            member: 1,
+            date: None,
+        };
+        run(&mut s, lend).unwrap();
+        assert_eq!(
+            run(&mut s, Command::MarkDamaged { id: 1 }),
             Err(LibrisError::BookStillBorrowed(BookId(1)))
         );
     }

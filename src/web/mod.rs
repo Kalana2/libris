@@ -61,6 +61,12 @@ where
             "/api/books/{id}",
             get(handlers::get_book::<B, M, L>).delete(handlers::remove_book::<B, M, L>),
         )
+        .route("/api/books/{id}/lost", post(handlers::mark_lost::<B, M, L>))
+        .route(
+            "/api/books/{id}/damaged",
+            post(handlers::mark_damaged::<B, M, L>),
+        )
+        .route("/api/books/{id}/repair", post(handlers::repair::<B, M, L>))
         .route(
             "/api/members",
             get(handlers::list_members::<B, M, L>).post(handlers::add_member::<B, M, L>),
@@ -416,5 +422,33 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let today = chrono::Local::now().date_naive().to_string();
         assert_eq!(body["return_date"], today);
+    }
+
+    // ---------------- Book state
+
+    #[tokio::test]
+    async fn damage_then_repair_then_lose_a_book() {
+        let app = app();
+        let (status, body) = post(&app, "/api/books/2/damaged", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "damaged");
+        let (_, body) = post(&app, "/api/books/2/repair", json!({})).await;
+        assert_eq!(body["status"], "available");
+        let (_, body) = post(&app, "/api/books/2/lost", json!({})).await;
+        assert_eq!(body["status"], "lost");
+    }
+
+    #[tokio::test]
+    async fn book_state_errors_are_json() {
+        let app = app();
+        let (status, body) = post(&app, "/api/books/1/lost", json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "book_still_borrowed");
+        let (status, body) = post(&app, "/api/books/2/repair", json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "book_not_damaged");
+        let (status, body) = post(&app, "/api/books/9/damaged", json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "book_not_found");
     }
 }
