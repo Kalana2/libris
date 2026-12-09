@@ -10,7 +10,7 @@ Technical guide for working on **Libris** with Claude Code. Read this before mak
 
 - **Owner:** Kala (GitHub: `Kalana2`)
 - **Background:** comfortable with Python and C/C++, new to Rust
-- **Version target:** v1, a CLI app with in-memory storage first and JSON file persistence later
+- **Version target:** v1 (released as `v1.0.0`) is a CLI app with JSON file persistence. v1.1 adds an HTTP JSON API (`libris serve`) for a future web front end.
 - **Later use:** in Phase 4 of the wider learning plan, Libris becomes `mcp-libris`, an MCP server an AI agent can call. Keep the domain and service layers independent of the CLI so they can be reused.
 
 ### v1 features
@@ -94,9 +94,9 @@ repos:
 Layered architecture. Dependencies point **inward only**:
 
 ```
-CLI (main.rs)  →  Service  →  Repository (trait)  →  Domain
-                                   ↑
-                     InMemoryRepo / JsonRepo (implementations)
+CLI (cli/) or HTTP (web/)  →  Service  →  Repository (trait)  →  Domain
+                                               ↑
+                                 InMemoryRepo / JsonRepo (implementations)
 ```
 
 | Layer | Responsibility | Must NOT |
@@ -106,6 +106,7 @@ CLI (main.rs)  →  Service  →  Repository (trait)  →  Domain
 | `repository/` | Storage behind a trait (`BookRepository`, and so on) | Contain business rules |
 | `service/` | Use cases that coordinate several entities ("lend book X to member Y") | Print or parse CLI input |
 | `main.rs` / `cli/` | Parse commands, call services, print results | Contain business rules |
+| `web/` | HTTP routes, JSON request/response shapes (DTOs), mapping `LibrisError` to status codes | Contain business rules; be used by `lib.rs` |
 
 ### Principles in use
 
@@ -155,9 +156,15 @@ libris/
 │   ├── service/
 │   │   ├── mod.rs
 │   │   └── library.rs         # LibraryService
-│   └── cli/
-│       ├── mod.rs             # clap definitions (Cli, Command)
-│       └── commands.rs        # execute(): runs a command and returns the text
+│   ├── cli/
+│   │   ├── mod.rs             # clap definitions (Cli, TopCommand, Command)
+│   │   └── commands.rs        # execute(): runs a command and returns the text
+│   └── web/                   # HTTP API (axum), in the binary only
+│       ├── mod.rs             # serve(), router(), shared AppState, CORS
+│       ├── handlers.rs        # one async fn per endpoint
+│       ├── dto.rs             # JSON response shapes
+│       ├── error.rs           # ApiError: LibrisError -> status + JSON body
+│       └── extract.rs         # AppJson / AppPath / AppQuery extractors
 └── tests/
     ├── library_flow.rs        # integration test through the public API
     └── persistence.rs         # data survives restarts
@@ -347,6 +354,12 @@ feat(domain): add BookStatus with lend/return rules
 | 11 | CLI | `clap` derive, subcommands | ✅ Done |
 | 12 | JSON persistence | `serde`, file I/O, a second repository implementation | ✅ Done |
 | 13 | Overdue report + v1 polish | iterators, `filter`/`map`, README, tag `v1.0.0` | ✅ Done |
+| 14 | `serve` + first route | `async`/`.await`, tokio runtime, axum `Router` | ✅ Done |
+| 15 | Shared state + read endpoints | `Arc<Mutex<..>>`, extractors, DTOs with `Serialize` | ✅ Done |
+| 16 | Errors as HTTP responses | orphan rule, newtype + `IntoResponse`, status codes | ✅ Done |
+| 17 | Write endpoints | `Deserialize`, `deny_unknown_fields`, custom extractor | ✅ Done |
+| 18 | Lost / damaged / repair | closures (`impl FnOnce`), rules spanning entities | ✅ Done |
+| 19 | CORS + API docs | `tower-http` layers, consistent JSON errors, README | ✅ Done |
 
 Update the **Status** column as lessons are completed.
 
