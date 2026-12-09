@@ -2,7 +2,7 @@
 //! body such as `{"error": "book_not_found", "message": "book 9 not found"}`.
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use libris::LibrisError;
@@ -18,8 +18,24 @@ use serde_json::json;
 pub enum ApiError {
     /// A lookup or business rule in the library failed.
     Library(LibrisError),
-    /// The request body was not the JSON this endpoint expects.
-    InvalidJson(JsonRejection),
+    /// The request itself was wrong before the library was reached: a bad
+    /// body, path or query value, or a URL that matches no route.
+    InvalidRequest {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    },
+}
+
+impl ApiError {
+    /// The answer for a URL that matches no route.
+    pub fn route_not_found() -> Self {
+        Self::InvalidRequest {
+            status: StatusCode::NOT_FOUND,
+            code: "route_not_found",
+            message: "no such endpoint".to_string(),
+        }
+    }
 }
 
 /// Lets handlers use `?` on any `Result<_, LibrisError>`.
@@ -29,10 +45,39 @@ impl From<LibrisError> for ApiError {
     }
 }
 
-/// Lets `AppJson` turn a rejected body into an `ApiError`.
+// The three `From<...Rejection>` impls let our extractors (`AppJson`,
+// `AppPath`, `AppQuery`) turn axum's plain-text rejections into an
+// `ApiError`. axum already picks the right status for each: 400 for broken
+// JSON or a bad value, 415 for a missing JSON content type, 422 for wrong or
+// missing fields.
+
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
-        Self::InvalidJson(rejection)
+        Self::InvalidRequest {
+            status: rejection.status(),
+            code: "invalid_json",
+            message: rejection.body_text(),
+        }
+    }
+}
+
+impl From<PathRejection> for ApiError {
+    fn from(rejection: PathRejection) -> Self {
+        Self::InvalidRequest {
+            status: rejection.status(),
+            code: "invalid_path",
+            message: rejection.body_text(),
+        }
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        Self::InvalidRequest {
+            status: rejection.status(),
+            code: "invalid_query",
+            message: rejection.body_text(),
+        }
     }
 }
 
@@ -50,11 +95,11 @@ impl IntoResponse for ApiError {
                 };
                 (status(&error), code(&error), message)
             }
-            // axum already picks the right status: 400 for broken JSON, 415
-            // for a missing JSON content type, 422 for wrong or missing fields.
-            Self::InvalidJson(rejection) => {
-                (rejection.status(), "invalid_json", rejection.body_text())
-            }
+            Self::InvalidRequest {
+                status,
+                code,
+                message,
+            } => (status, code, message),
         };
         (status, Json(json!({ "error": code, "message": message }))).into_response()
     }

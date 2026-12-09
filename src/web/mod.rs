@@ -86,6 +86,7 @@ where
             "/api/loans/{id}/return",
             post(handlers::return_book::<B, M, L>),
         )
+        .fallback(handlers::route_not_found)
         .with_state(state)
         .layer(cors())
 }
@@ -208,9 +209,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_route_is_404() {
-        let (status, _) = get(&app(), "/api/nope").await;
+    async fn unknown_route_is_a_json_404() {
+        let (status, body) = get(&app(), "/api/nope").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "route_not_found");
+    }
+
+    #[tokio::test]
+    async fn bad_path_and_query_values_are_json_400s() {
+        let app = app();
+        let (status, body) = get(&app, "/api/books/abc").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_path");
+        let (status, body) = get(&app, "/api/loans/overdue?date=tomorrow").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_query");
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@
 use std::sync::{MutexGuard, PoisonError};
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::NaiveDate;
 use libris::domain::book::{Book, BookId};
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::AppState;
 use super::dto::{BookDto, LoanDto, MemberDto, OverdueDto};
 use super::error::ApiError;
-use super::extract::AppJson;
+use super::extract::{AppJson, AppPath, AppQuery};
 
 /// Locks the shared service.
 ///
@@ -39,6 +39,11 @@ fn date_or_today(date: Option<NaiveDate>) -> NaiveDate {
     date.unwrap_or_else(|| chrono::Local::now().date_naive())
 }
 
+/// Any URL that matches no route.
+pub async fn route_not_found() -> ApiError {
+    ApiError::route_not_found()
+}
+
 pub async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
 }
@@ -51,7 +56,7 @@ pub struct BookQuery {
 /// `GET /api/books`, or `GET /api/books?q=text` to search title and author.
 pub async fn list_books<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Query(query): Query<BookQuery>,
+    AppQuery(query): AppQuery<BookQuery>,
 ) -> Json<Vec<BookDto>>
 where
     B: BookRepository + Send + 'static,
@@ -70,7 +75,7 @@ where
 /// `GET /api/books/{id}`
 pub async fn get_book<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Path(id): Path<u32>,
+    AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
     B: BookRepository + Send + 'static,
@@ -113,7 +118,7 @@ where
 /// `GET /api/loans/{id}`
 pub async fn get_loan<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Path(id): Path<u32>,
+    AppPath(id): AppPath<u32>,
 ) -> Result<Json<LoanDto>, ApiError>
 where
     B: BookRepository + Send + 'static,
@@ -133,7 +138,7 @@ pub struct DateQuery {
 /// `GET /api/loans/overdue`, or `?date=YYYY-MM-DD` to check another day.
 pub async fn overdue_loans<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Query(query): Query<DateQuery>,
+    AppQuery(query): AppQuery<DateQuery>,
 ) -> Json<Vec<OverdueDto>>
 where
     B: BookRepository + Send + 'static,
@@ -194,7 +199,7 @@ where
 /// `DELETE /api/books/{id}`: 204 with no body. A book on loan is refused.
 pub async fn remove_book<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Path(id): Path<u32>,
+    AppPath(id): AppPath<u32>,
 ) -> Result<StatusCode, ApiError>
 where
     B: BookRepository + Send + 'static,
@@ -269,7 +274,7 @@ pub struct ReturnLoan {
 /// `POST /api/loans/{id}/return`: 200 with the closed loan.
 pub async fn return_book<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Path(id): Path<u32>,
+    AppPath(id): AppPath<u32>,
     AppJson(body): AppJson<ReturnLoan>,
 ) -> Result<Json<LoanDto>, ApiError>
 where
@@ -286,7 +291,7 @@ where
 /// `POST /api/books/{id}/lost`: 200 with the updated book.
 pub async fn mark_lost<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Path(id): Path<u32>,
+    AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
     B: BookRepository + Send + 'static,
@@ -301,7 +306,7 @@ where
 /// `POST /api/books/{id}/damaged`: 200 with the updated book.
 pub async fn mark_damaged<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Path(id): Path<u32>,
+    AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
     B: BookRepository + Send + 'static,
@@ -316,7 +321,7 @@ where
 /// `POST /api/books/{id}/repair`: 200 with the updated book.
 pub async fn repair<B, M, L>(
     State(state): State<AppState<B, M, L>>,
-    Path(id): Path<u32>,
+    AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
     B: BookRepository + Send + 'static,
