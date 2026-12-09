@@ -58,6 +58,21 @@ pub enum Command {
         #[arg(long)]
         id: u32,
     },
+    /// Mark a book as lost (it must not be on loan)
+    MarkLost {
+        #[arg(long)]
+        id: u32,
+    },
+    /// Mark a book as damaged (it must not be on loan)
+    MarkDamaged {
+        #[arg(long)]
+        id: u32,
+    },
+    /// Repair a damaged book so it can be lent again
+    Repair {
+        #[arg(long)]
+        id: u32,
+    },
     /// Register a member
     AddMember {
         #[arg(long)]
@@ -226,6 +241,16 @@ mod tests {
         assert!(matches!(library(cli), Command::FindBook { ref text } if text == "dune"));
         let cli = Cli::try_parse_from(["libris", "remove-book", "--id", "4"]).unwrap();
         assert!(matches!(library(cli), Command::RemoveBook { id: 4 }));
+    }
+
+    #[test]
+    fn parses_book_state_commands() {
+        let cli = Cli::try_parse_from(["libris", "mark-lost", "--id", "3"]).unwrap();
+        assert!(matches!(library(cli), Command::MarkLost { id: 3 }));
+        let cli = Cli::try_parse_from(["libris", "mark-damaged", "--id", "4"]).unwrap();
+        assert!(matches!(library(cli), Command::MarkDamaged { id: 4 }));
+        let cli = Cli::try_parse_from(["libris", "repair", "--id", "4"]).unwrap();
+        assert!(matches!(library(cli), Command::Repair { id: 4 }));
     }
 
     #[test]
