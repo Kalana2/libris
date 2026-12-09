@@ -2,7 +2,7 @@
 // result under its key, and shares it with every component that asks, so
 // the sidebar and a page showing the same books make a single request.
 
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 
 import { api } from '../api/client'
 
@@ -20,7 +20,13 @@ export function useHealth() {
 }
 
 export function useBooks(q = '') {
-  return useQuery({ queryKey: keys.books(q), queryFn: () => api.books(q) })
+  return useQuery({
+    queryKey: keys.books(q),
+    queryFn: () => api.books(q),
+    // While a new search loads, keep showing the previous results instead of
+    // flashing an empty table.
+    placeholderData: keepPreviousData,
+  })
 }
 
 export function useMembers() {
