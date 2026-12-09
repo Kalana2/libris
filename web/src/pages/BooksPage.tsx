@@ -7,12 +7,15 @@ import { AddBookDialog } from '../components/AddBookDialog'
 import { Avatar } from '../components/Avatar'
 import { BookDrawer } from '../components/BookDrawer'
 import { Button } from '../components/Button'
+import { BulkBar } from '../components/BulkBar'
 import { PageHeader } from '../components/PageHeader'
 import { StatusBadge } from '../components/StatusBadge'
 import { PageTitle, SkeletonRows, Table, TableMessage, Th, ViewTabs } from '../components/Table'
 import { useBooks, useLoans, useMembers } from '../hooks/queries'
 import { useDebouncedValue } from '../hooks/useDebouncedValue'
 import { VIEWS, type ViewId, borrowerByBook, countByView, inView, parseView } from '../lib/books'
+
+const COLS = 8
 
 /**
  * The books table. The view (tab) and search text live in the URL
@@ -66,6 +69,20 @@ export function BooksPage() {
   const all = useMemo(() => books.data ?? [], [books.data])
   const counts = useMemo(() => countByView(all), [all])
   const rows = useMemo(() => all.filter((book) => inView(book, view)), [all, view])
+
+  // Selected book IDs. Only books visible in the current view and search
+  // count, so changing the filter can never act on rows you can't see.
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<number>>(new Set())
+  const selected = rows.filter((book) => selectedIds.has(book.id))
+  const allSelected = rows.length > 0 && selected.length === rows.length
+  const toggle = (id: number) =>
+    setSelectedIds((ids) => {
+      const next = new Set(ids)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  const toggleAll = () => setSelectedIds(allSelected ? new Set() : new Set(rows.map((b) => b.id)))
   const borrowers = useMemo(
     () => borrowerByBook(loans.data ?? [], members.data ?? []),
     [loans.data, members.data],
@@ -103,22 +120,22 @@ export function BooksPage() {
 
   let body: ReactNode
   if (books.isPending) {
-    body = <SkeletonRows cols={7} />
+    body = <SkeletonRows cols={COLS} />
   } else if (books.isError) {
     body = (
-      <TableMessage cols={7} icon={AlertTriangle} title="Couldn't load books">
+      <TableMessage cols={COLS} icon={AlertTriangle} title="Couldn't load books">
         {books.error.message}
       </TableMessage>
     )
   } else if (all.length === 0 && !q) {
     body = (
-      <TableMessage cols={7} icon={BookOpen} title="No books yet">
+      <TableMessage cols={COLS} icon={BookOpen} title="No books yet">
         Books you add will appear here.
       </TableMessage>
     )
   } else if (rows.length === 0) {
     body = (
-      <TableMessage cols={7} icon={Search} title={q ? `No books match "${q}"` : 'No books in this view'}>
+      <TableMessage cols={COLS} icon={Search} title={q ? `No books match "${q}"` : 'No books in this view'}>
         <button type="button" onClick={clearFilters} className="text-accent-fg hover:underline">
           Clear filters
         </button>
@@ -126,7 +143,14 @@ export function BooksPage() {
     )
   } else {
     body = rows.map((book) => (
-      <BookRow key={book.id} book={book} borrower={borrowers.get(book.id)} onOpen={() => openBook(book.id)} />
+      <BookRow
+        key={book.id}
+        book={book}
+        borrower={borrowers.get(book.id)}
+        selected={selectedIds.has(book.id)}
+        onToggle={() => toggle(book.id)}
+        onOpen={() => openBook(book.id)}
+      />
     ))
   }
 
@@ -168,7 +192,20 @@ export function BooksPage() {
       <Table
         head={
           <>
-            <Th className="w-[76px] pl-5">ID</Th>
+            <Th className="w-[44px] pl-5">
+              <input
+                type="checkbox"
+                aria-label="Select all books in this view"
+                checked={allSelected}
+                // "Some but not all" has no HTML attribute; it is a DOM property.
+                ref={(el) => {
+                  if (el) el.indeterminate = selected.length > 0 && !allSelected
+                }}
+                onChange={toggleAll}
+                className="size-4 accent-primary"
+              />
+            </Th>
+            <Th className="w-[60px]">ID</Th>
             <Th>Title</Th>
             <Th className="w-[220px]">Author</Th>
             <Th className="w-[80px] text-right">Year</Th>
@@ -187,6 +224,7 @@ export function BooksPage() {
         </footer>
       )}
 
+      {selected.length > 0 && <BulkBar books={selected} onDone={() => setSelectedIds(new Set())} />}
       {openId !== null && <BookDrawer bookId={openId} onClose={closeBook} />}
       {adding && (
         <AddBookDialog
@@ -202,10 +240,36 @@ export function BooksPage() {
   )
 }
 
-function BookRow({ book, borrower, onOpen }: { book: Book; borrower?: Member; onOpen: () => void }) {
+function BookRow({
+  book,
+  borrower,
+  selected,
+  onToggle,
+  onOpen,
+}: {
+  book: Book
+  borrower?: Member
+  selected: boolean
+  onToggle: () => void
+  onOpen: () => void
+}) {
   return (
-    <tr onClick={onOpen} className="h-11 cursor-pointer border-b border-line hover:bg-hover">
-      <td className="px-2 pl-5 font-mono text-xs text-fg-subtle">#{book.id}</td>
+    <tr
+      onClick={onOpen}
+      aria-selected={selected}
+      className={`h-11 cursor-pointer border-b border-line ${selected ? 'bg-selected' : 'hover:bg-hover'}`}
+    >
+      {/* Clicking the checkbox cell selects; it must not also open the drawer. */}
+      <td className="px-2 pl-5" onClick={(e) => e.stopPropagation()}>
+        <input
+          type="checkbox"
+          aria-label={`Select ${book.title}`}
+          checked={selected}
+          onChange={onToggle}
+          className="size-4 accent-primary"
+        />
+      </td>
+      <td className="px-2 font-mono text-xs text-fg-subtle">#{book.id}</td>
       <td className="max-w-0 truncate px-2 font-medium">
         {/* A real button, so the row can be opened with the keyboard too. */}
         <button type="button" onClick={onOpen} className="max-w-full truncate text-left hover:underline">

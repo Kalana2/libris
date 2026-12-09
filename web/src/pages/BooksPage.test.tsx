@@ -32,7 +32,7 @@ function titles() {
   const body = screen.getAllByRole('rowgroup')[1]
   return within(body)
     .queryAllByRole('row')
-    .map((row) => within(row).queryAllByRole('cell')[1]?.textContent)
+    .map((row) => within(row).queryAllByRole('cell')[2]?.textContent) // after the checkbox and ID
 }
 
 afterEach(() => {
