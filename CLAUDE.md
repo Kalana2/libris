@@ -47,6 +47,7 @@ This is a **learning** repo. Follow these rules:
 | `rustfmt` | Formatting |
 | `clippy` | Linting (warnings are errors) |
 | `pre-commit` | Runs fmt, clippy and tests before every commit |
+| GitHub Actions (`.github/workflows/ci.yml`) | Runs the same checks on every pull request and push to `master`, on a clean machine |
 | git | Version control with Conventional Commits |
 | Node 22 + npm | Front end tooling (`web/`) |
 | React 19 + TypeScript (strict) + Vite | Web UI |
@@ -355,7 +356,7 @@ feat(domain): add BookStatus with lend/return rules
 1. Start every piece of work on a branch from an up-to-date `master`: `git switch master && git pull && git switch -c <type>/<topic>`. Branch types match the commit types: `feat/http-api`, `fix/overdue-count`, `docs/readme`.
 2. Commit in small steps, one Conventional Commit per lesson or logical change, with the pre-commit hooks passing.
 3. Push the branch (`git push -u origin <branch>`) and open a pull request into `master` (`gh pr create`). The PR description says what changed, why, and how it was tested.
-4. Merge only through the PR, after review, then delete the branch. Use a merge commit so each lesson's commit stays visible in history.
+4. Merge only through the PR, after review **and green CI checks**, then delete the branch. Use a merge commit so each lesson's commit stays visible in history.
 5. Never rewrite history that has been pushed (no force-push to `master`). Release by tagging `master` (`git tag -a vX.Y.Z`).
 
 ---
