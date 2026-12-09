@@ -23,7 +23,7 @@ fn run_command(data_dir: &Path, command: Command) -> Result<String, LibrisError>
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let Cli { data_dir, command } = cli;
     match command {
-        TopCommand::Serve { port } => web::serve(&data_dir, port),
+        TopCommand::Serve { port, web_dir } => web::serve(&data_dir, &web_dir, port),
         TopCommand::Library(command) => {
             println!("{}", run_command(&data_dir, command)?);
             Ok(())

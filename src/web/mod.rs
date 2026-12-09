@@ -17,78 +17,96 @@ use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMembe
 use libris::repository::{BookRepository, LoanRepository, MemberRepository};
 use libris::service::library::LibraryService;
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 
 /// The one service every request shares. `Arc` lets many requests own it
 /// at once; `Mutex` lets only one of them use it at a time.
 pub type AppState<B, M, L> = Arc<Mutex<LibraryService<B, M, L>>>;
 
 /// Opens the JSON data in `data_dir` and serves it on `127.0.0.1:port`
-/// until the process stops.
+/// until the process stops. If `web_dir` holds a built front end
+/// (`index.html`), the same server also serves the web UI at `/`.
 ///
 /// `main` is synchronous, so this builds the tokio runtime itself and
 /// blocks on the async server.
-pub fn serve(data_dir: &Path, port: u16) -> Result<(), Box<dyn Error>> {
+pub fn serve(data_dir: &Path, web_dir: &Path, port: u16) -> Result<(), Box<dyn Error>> {
     let service = LibraryService::new(
         JsonBookRepository::open(data_dir.join("books.json"))?,
         JsonMemberRepository::open(data_dir.join("members.json"))?,
         JsonLoanRepository::open(data_dir.join("loans.json"))?,
     );
-    let app = router(service);
+    let has_ui = web_dir.join("index.html").is_file();
+    let app = router(service, has_ui.then_some(web_dir));
 
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-        println!("Libris API listening on http://{}", listener.local_addr()?);
+        let address = listener.local_addr()?;
+        println!("Libris API listening on http://{address}/api");
+        if has_ui {
+            println!("Web UI on http://{address}/ (from {})", web_dir.display());
+        } else {
+            println!(
+                "No web UI in {} (run `npm run build` in web/); serving the API only",
+                web_dir.display()
+            );
+        }
         axum::serve(listener, app).await?;
         Ok(())
     })
 }
 
-/// All routes of the API, over any repositories. `serve` passes the JSON
-/// ones; tests pass the in-memory ones.
-fn router<B, M, L>(service: LibraryService<B, M, L>) -> Router
+/// The whole app, over any repositories. `serve` passes the JSON ones;
+/// tests pass the in-memory ones.
+///
+/// The API lives under `/api` and answers unknown API URLs with its JSON
+/// 404. With a `web_dir`, every other path serves the built front end; a
+/// path that is not a file (such as `/books`) gets `index.html`, so the
+/// browser-side router can show that page, even after a reload.
+fn router<B, M, L>(service: LibraryService<B, M, L>, web_dir: Option<&Path>) -> Router
 where
     B: BookRepository + Send + 'static,
     M: MemberRepository + Send + 'static,
     L: LoanRepository + Send + 'static,
 {
     let state: AppState<B, M, L> = Arc::new(Mutex::new(service));
-    Router::new()
-        .route("/api/health", get(handlers::health))
+    let api = Router::new()
+        .route("/health", get(handlers::health))
         .route(
-            "/api/books",
+            "/books",
             get(handlers::list_books::<B, M, L>).post(handlers::add_book::<B, M, L>),
         )
         .route(
-            "/api/books/{id}",
+            "/books/{id}",
             get(handlers::get_book::<B, M, L>).delete(handlers::remove_book::<B, M, L>),
         )
-        .route("/api/books/{id}/lost", post(handlers::mark_lost::<B, M, L>))
+        .route("/books/{id}/lost", post(handlers::mark_lost::<B, M, L>))
         .route(
-            "/api/books/{id}/damaged",
+            "/books/{id}/damaged",
             post(handlers::mark_damaged::<B, M, L>),
         )
-        .route("/api/books/{id}/repair", post(handlers::repair::<B, M, L>))
+        .route("/books/{id}/repair", post(handlers::repair::<B, M, L>))
         .route(
-            "/api/members",
+            "/members",
             get(handlers::list_members::<B, M, L>).post(handlers::add_member::<B, M, L>),
         )
         .route(
-            "/api/loans",
+            "/loans",
             get(handlers::list_loans::<B, M, L>).post(handlers::lend_book::<B, M, L>),
         )
-        .route(
-            "/api/loans/overdue",
-            get(handlers::overdue_loans::<B, M, L>),
-        )
-        .route("/api/loans/{id}", get(handlers::get_loan::<B, M, L>))
-        .route(
-            "/api/loans/{id}/return",
-            post(handlers::return_book::<B, M, L>),
-        )
+        .route("/loans/overdue", get(handlers::overdue_loans::<B, M, L>))
+        .route("/loans/{id}", get(handlers::get_loan::<B, M, L>))
+        .route("/loans/{id}/return", post(handlers::return_book::<B, M, L>))
         .fallback(handlers::route_not_found)
-        .with_state(state)
-        .layer(cors())
+        .with_state(state);
+
+    let app = Router::new().nest("/api", api);
+    let app = match web_dir {
+        Some(dir) => app
+            .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")))),
+        None => app.fallback(handlers::route_not_found),
+    };
+    app.layer(cors())
 }
 
 /// Front ends allowed to call the API from a browser: a dev server on the
@@ -146,7 +164,7 @@ mod tests {
             .unwrap();
         s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
-        router(s)
+        router(s, None)
     }
 
     /// Sends one request through the router. `body` is sent as JSON.
@@ -510,5 +528,89 @@ mod tests {
     #[tokio::test]
     async fn other_websites_are_not_allowed() {
         assert_eq!(preflight(&app(), "https://evil.example").await, None);
+    }
+
+    // ---------------- Web UI
+
+    /// A tiny "built front end": index.html plus one asset.
+    fn built_ui() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><title>Libris</title>",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/app.js"), "console.log('libris')").unwrap();
+        dir
+    }
+
+    async fn get_text(app: &Router, uri: &str) -> (StatusCode, String, String) {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let kind = response
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, kind, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn ui_app(dir: &Path) -> Router {
+        let service = LibraryService::new(
+            InMemoryBookRepository::new(),
+            InMemoryMemberRepository::new(),
+            InMemoryLoanRepository::new(),
+        );
+        router(service, Some(dir))
+    }
+
+    #[tokio::test]
+    async fn serves_the_built_ui_and_its_assets() {
+        let dir = built_ui();
+        let app = ui_app(dir.path());
+        let (status, kind, body) = get_text(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(kind.starts_with("text/html"));
+        assert!(body.contains("<title>Libris</title>"));
+        let (status, kind, _) = get_text(&app, "/assets/app.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(kind.contains("javascript"));
+    }
+
+    #[tokio::test]
+    async fn browser_routes_get_index_html() {
+        let dir = built_ui();
+        let app = ui_app(dir.path());
+        let (status, kind, body) = get_text(&app, "/books?book=6").await;
+        // 200, not 404: /books is a real page of the app, rendered in the browser.
+        assert_eq!(status, StatusCode::OK);
+        assert!(kind.starts_with("text/html"));
+        assert!(body.contains("<title>Libris</title>"));
+    }
+
+    #[tokio::test]
+    async fn the_api_still_answers_under_api() {
+        let dir = built_ui();
+        let app = ui_app(dir.path());
+        let (status, body) = get(&app, "/api/books").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!([]));
+        // An unknown API URL is a JSON 404, never the web page.
+        let (status, body) = get(&app, "/api/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "route_not_found");
+    }
+
+    #[tokio::test]
+    async fn without_a_ui_other_paths_are_json_404s() {
+        let (status, body) = get(&app(), "/books").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "route_not_found");
     }
 }
