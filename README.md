@@ -168,6 +168,8 @@ npm run build                               # production build into web/dist
 ```
 
 The pre-commit hooks run the Rust checks for Rust changes and `npm run check`
-for changes under `web/`.
+for changes under `web/`. GitHub Actions (`.github/workflows/ci.yml`) runs
+all of them again, on a clean machine, for every pull request and every push
+to `master`.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/).
