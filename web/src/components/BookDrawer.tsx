@@ -1,4 +1,4 @@
-import { AlertTriangle, SearchX, Trash2, Wrench } from 'lucide-react'
+import { AlertTriangle, ArrowLeftRight, SearchX, Trash2, Wrench } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 
 import type { Book, Loan, Member } from '../api/types'
@@ -9,7 +9,9 @@ import { formatDate } from '../lib/format'
 import { Avatar } from './Avatar'
 import { Button } from './Button'
 import { Callout } from './Callout'
+import { LendDialog } from './LendDialog'
 import { Drawer } from './Overlay'
+import { ReturnButton } from './ReturnButton'
 import { StatusBadge } from './StatusBadge'
 
 /**
@@ -30,6 +32,7 @@ export function BookDrawer({ bookId, onClose }: { bookId: number; onClose: () =>
   const remove = useRemoveBook()
   const [error, setError] = useState<string | null>(null)
   const [confirmingRemove, setConfirmingRemove] = useState(false)
+  const [lending, setLending] = useState(false)
 
   const book = books.data?.find((b) => b.id === bookId)
   const busy = repair.isPending || markLost.isPending || markDamaged.isPending || remove.isPending
@@ -67,6 +70,7 @@ export function BookDrawer({ bookId, onClose }: { bookId: number; onClose: () =>
   const canRepair = book.status === 'damaged'
   const canDamage = book.status === 'available'
   const canLose = book.status === 'available' || book.status === 'damaged'
+  const canLend = book.status === 'available'
 
   const footer = confirmingRemove ? (
     <>
@@ -105,8 +109,14 @@ export function BookDrawer({ bookId, onClose }: { bookId: number; onClose: () =>
         {book.author} · {book.year} · {book.pages} pages
       </p>
 
-      {(canRepair || canDamage || canLose) && (
+      {(canRepair || canDamage || canLose || canLend || openLoan) && (
         <div className="mt-5 flex flex-wrap gap-2">
+          {canLend && (
+            <Button variant="primary" icon={ArrowLeftRight} disabled={busy} onClick={() => setLending(true)}>
+              Lend
+            </Button>
+          )}
+          {openLoan && <ReturnButton loanId={openLoan.id} title={book.title} variant="primary" />}
           {canRepair && (
             <Button
               variant="primary"
@@ -184,6 +194,7 @@ export function BookDrawer({ bookId, onClose }: { bookId: number; onClose: () =>
           </ul>
         )}
       </section>
+      {lending && <LendDialog bookId={book.id} onClose={() => setLending(false)} />}
     </Drawer>
   )
 }

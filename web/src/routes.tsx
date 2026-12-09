@@ -2,6 +2,7 @@ import type { RouteObject } from 'react-router'
 
 import { AppShell } from './components/AppShell'
 import { BooksPage } from './pages/BooksPage'
+import { LoansPage } from './pages/LoansPage'
 import { NotFound } from './pages/NotFound'
 import { Placeholder } from './pages/Placeholder'
 
@@ -17,11 +18,8 @@ export const routes: RouteObject[] = [
         path: 'members',
         element: <Placeholder crumbs={['Library', 'Members']} title="Members" lesson={24} />,
       },
-      { path: 'loans', element: <Placeholder crumbs={['Library', 'Loans']} title="Loans" lesson={24} /> },
-      {
-        path: 'overdue',
-        element: <Placeholder crumbs={['Library', 'Overdue']} title="Overdue" lesson={24} />,
-      },
+      { path: 'loans', element: <LoansPage key="loans" defaultView="open" title="Loans" /> },
+      { path: 'overdue', element: <LoansPage key="overdue" defaultView="overdue" title="Overdue" /> },
       { path: '*', element: <NotFound /> },
     ],
   },

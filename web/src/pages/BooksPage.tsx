@@ -9,6 +9,7 @@ import { BookDrawer } from '../components/BookDrawer'
 import { Button } from '../components/Button'
 import { PageHeader } from '../components/PageHeader'
 import { StatusBadge } from '../components/StatusBadge'
+import { PageTitle, SkeletonRows, Table, TableMessage, Th, ViewTabs } from '../components/Table'
 import { useBooks, useLoans, useMembers } from '../hooks/queries'
 import { useDebouncedValue } from '../hooks/useDebouncedValue'
 import { VIEWS, type ViewId, borrowerByBook, countByView, inView, parseView } from '../lib/books'
@@ -102,26 +103,26 @@ export function BooksPage() {
 
   let body: ReactNode
   if (books.isPending) {
-    body = <SkeletonRows />
+    body = <SkeletonRows cols={7} />
   } else if (books.isError) {
     body = (
-      <Message icon={AlertTriangle} title="Couldn't load books">
+      <TableMessage cols={7} icon={AlertTriangle} title="Couldn't load books">
         {books.error.message}
-      </Message>
+      </TableMessage>
     )
   } else if (all.length === 0 && !q) {
     body = (
-      <Message icon={BookOpen} title="No books yet">
+      <TableMessage cols={7} icon={BookOpen} title="No books yet">
         Books you add will appear here.
-      </Message>
+      </TableMessage>
     )
   } else if (rows.length === 0) {
     body = (
-      <Message icon={Search} title={q ? `No books match "${q}"` : 'No books in this view'}>
+      <TableMessage cols={7} icon={Search} title={q ? `No books match "${q}"` : 'No books in this view'}>
         <button type="button" onClick={clearFilters} className="text-accent-fg hover:underline">
           Clear filters
         </button>
-      </Message>
+      </TableMessage>
     )
   } else {
     body = rows.map((book) => (
@@ -137,23 +138,9 @@ export function BooksPage() {
         </Button>
       </PageHeader>
 
-      <div className="flex flex-col gap-3 border-b border-line px-5 pt-5">
-        <div className="flex items-baseline gap-2">
-          <h1 className="text-xl font-semibold tracking-tight">Books</h1>
-          <span className="font-mono text-sm text-fg-subtle">{total}</span>
-        </div>
-        <nav aria-label="Views" className="flex gap-5">
-          {VIEWS.map(({ id, label }) => (
-            <ViewTab
-              key={id}
-              label={label}
-              count={books.data ? counts[id] : undefined}
-              active={view === id}
-              onClick={() => setView(id)}
-            />
-          ))}
-        </nav>
-      </div>
+      <PageTitle title="Books" count={total}>
+        <ViewTabs views={VIEWS} active={view} counts={books.data && counts} onChange={setView} />
+      </PageTitle>
 
       <div className="flex items-center gap-2 border-b border-line px-5 py-2.5">
         <label className="flex w-72 items-center gap-2 rounded-md border border-line bg-surface px-2.5 py-1.5 focus-within:border-accent focus-within:ring-3 focus-within:ring-accent/15">
@@ -178,22 +165,21 @@ export function BooksPage() {
         </label>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full border-collapse text-[13px]">
-          <thead className="sticky top-0 z-10 bg-subtle text-xs font-medium text-fg-muted">
-            <tr className="border-b border-line">
-              <Th className="w-[76px] pl-5">ID</Th>
-              <Th>Title</Th>
-              <Th className="w-[220px]">Author</Th>
-              <Th className="w-[80px] text-right">Year</Th>
-              <Th className="w-[80px] text-right">Pages</Th>
-              <Th className="w-[136px]">Status</Th>
-              <Th className="w-[200px] pr-5">Borrower</Th>
-            </tr>
-          </thead>
-          <tbody>{body}</tbody>
-        </table>
-      </div>
+      <Table
+        head={
+          <>
+            <Th className="w-[76px] pl-5">ID</Th>
+            <Th>Title</Th>
+            <Th className="w-[220px]">Author</Th>
+            <Th className="w-[80px] text-right">Year</Th>
+            <Th className="w-[80px] text-right">Pages</Th>
+            <Th className="w-[136px]">Status</Th>
+            <Th className="w-[200px] pr-5">Borrower</Th>
+          </>
+        }
+      >
+        {body}
+      </Table>
 
       {books.data && total !== undefined && (
         <footer className="border-t border-line px-5 py-2.5 text-xs text-fg-subtle">
@@ -214,36 +200,6 @@ export function BooksPage() {
       )}
     </>
   )
-}
-
-function ViewTab({
-  label,
-  count,
-  active,
-  onClick,
-}: {
-  label: string
-  count?: number
-  active: boolean
-  onClick: () => void
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={active}
-      className={`-mb-px flex items-center gap-1.5 border-b-2 pt-0.5 pb-2.5 text-[13px] font-medium ${
-        active ? 'border-fg text-fg' : 'border-transparent text-fg-muted hover:text-fg'
-      }`}
-    >
-      {label}
-      {count !== undefined && <span className="font-mono text-xs font-normal text-fg-subtle">{count}</span>}
-    </button>
-  )
-}
-
-function Th({ children, className = '' }: { children: ReactNode; className?: string }) {
-  return <th className={`px-2 py-2 text-left font-medium ${className}`}>{children}</th>
 }
 
 function BookRow({ book, borrower, onOpen }: { book: Book; borrower?: Member; onOpen: () => void }) {
@@ -271,38 +227,6 @@ function BookRow({ book, borrower, onOpen }: { book: Book; borrower?: Member; on
         ) : (
           <span className="text-fg-subtle">—</span>
         )}
-      </td>
-    </tr>
-  )
-}
-
-function SkeletonRows() {
-  return Array.from({ length: 6 }, (_, i) => (
-    <tr key={i} className="h-11 border-b border-line" aria-hidden>
-      <td colSpan={7} className="px-5">
-        <div className="h-3 w-2/3 animate-pulse rounded bg-subtle" />
-      </td>
-    </tr>
-  ))
-}
-
-function Message({
-  icon: Icon,
-  title,
-  children,
-}: {
-  icon: typeof Search
-  title: string
-  children: ReactNode
-}) {
-  return (
-    <tr>
-      <td colSpan={7} className="px-5 py-16 text-center">
-        <div className="flex flex-col items-center gap-1.5">
-          <Icon size={20} className="text-fg-subtle" aria-hidden />
-          <p className="text-sm font-semibold">{title}</p>
-          <div className="text-[13px] text-fg-muted">{children}</div>
-        </div>
       </td>
     </tr>
   )

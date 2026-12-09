@@ -7,7 +7,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../api/client'
-import type { NewBook } from '../api/types'
+import type { NewBook, NewLoan, NewMember } from '../api/types'
 
 function useLibraryMutation<TArgs, TResult>(write: (args: TArgs) => Promise<TResult>) {
   const client = useQueryClient()
@@ -22,3 +22,6 @@ export const useRemoveBook = () => useLibraryMutation((id: number) => api.remove
 export const useMarkLost = () => useLibraryMutation((id: number) => api.markLost(id))
 export const useMarkDamaged = () => useLibraryMutation((id: number) => api.markDamaged(id))
 export const useRepair = () => useLibraryMutation((id: number) => api.repair(id))
+export const useAddMember = () => useLibraryMutation((member: NewMember) => api.addMember(member))
+export const useLend = () => useLibraryMutation((loan: NewLoan) => api.lend(loan))
+export const useReturn = () => useLibraryMutation((loanId: number) => api.returnLoan(loanId))
