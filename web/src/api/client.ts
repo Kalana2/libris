@@ -1,7 +1,7 @@
 // A small typed client for the Libris API. Every call either returns the
 // parsed JSON or throws an `ApiError`, so callers handle failures in one way.
 
-import type { ApiErrorBody, Book, Health, Loan, Member, OverdueLoan } from './types'
+import type { ApiErrorBody, Book, Health, Loan, Member, NewBook, NewLoan, NewMember, OverdueLoan } from './types'
 
 /**
  * An error from the API, or from failing to reach it.
@@ -76,4 +76,13 @@ export const api = {
   members: () => request<Member[]>('GET', '/members'),
   loans: () => request<Loan[]>('GET', '/loans'),
   overdue: (date?: string) => request<OverdueLoan[]>('GET', `/loans/overdue${query({ date })}`),
+
+  addBook: (book: NewBook) => request<Book>('POST', '/books', book),
+  removeBook: (id: number) => request<void>('DELETE', `/books/${id}`),
+  markLost: (id: number) => request<Book>('POST', `/books/${id}/lost`),
+  markDamaged: (id: number) => request<Book>('POST', `/books/${id}/damaged`),
+  repair: (id: number) => request<Book>('POST', `/books/${id}/repair`),
+  addMember: (member: NewMember) => request<Member>('POST', '/members', member),
+  lend: (loan: NewLoan) => request<Loan>('POST', '/loans', loan),
+  returnLoan: (id: number, date?: string) => request<Loan>('POST', `/loans/${id}/return`, date ? { date } : {}),
 }

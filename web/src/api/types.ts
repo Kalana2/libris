@@ -48,3 +48,26 @@ export interface ApiErrorBody {
   error: string
   message: string
 }
+
+/** Body of `POST /api/books` (`NewBook` in `handlers.rs`). */
+export interface NewBook {
+  id: number
+  title: string
+  author: string
+  year: number
+  pages: number
+}
+
+/** Body of `POST /api/members`. */
+export interface NewMember {
+  id: number
+  name: string
+  email: string
+}
+
+/** Body of `POST /api/loans`. `date` defaults to today on the server. */
+export interface NewLoan {
+  book_id: number
+  member_id: number
+  date?: string
+}

@@ -1,9 +1,11 @@
 import { AlertTriangle, BookOpen, Plus, Search, X } from 'lucide-react'
-import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 
 import type { Book, Member } from '../api/types'
+import { AddBookDialog } from '../components/AddBookDialog'
 import { Avatar } from '../components/Avatar'
+import { BookDrawer } from '../components/BookDrawer'
 import { Button } from '../components/Button'
 import { PageHeader } from '../components/PageHeader'
 import { StatusBadge } from '../components/StatusBadge'
@@ -68,6 +70,31 @@ export function BooksPage() {
     [loans.data, members.data],
   )
 
+  // The open book lives in the URL too (`?book=6`), so the drawer can be
+  // linked to, and the browser's Back button closes it.
+  const openId = Number(params.get('book')) || null
+  const openBook = (id: number) =>
+    setParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.set('book', String(id))
+      return next
+    })
+  const closeBook = useCallback(
+    () =>
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev)
+          next.delete('book')
+          return next
+        },
+        { replace: true },
+      ),
+    [setParams],
+  )
+
+  const [adding, setAdding] = useState(false)
+  const nextId = Math.max(0, ...(library.data ?? []).map((b) => b.id)) + 1
+
   function clearFilters() {
     setText('')
     setParams(new URLSearchParams(), { replace: true })
@@ -97,13 +124,15 @@ export function BooksPage() {
       </Message>
     )
   } else {
-    body = rows.map((book) => <BookRow key={book.id} book={book} borrower={borrowers.get(book.id)} />)
+    body = rows.map((book) => (
+      <BookRow key={book.id} book={book} borrower={borrowers.get(book.id)} onOpen={() => openBook(book.id)} />
+    ))
   }
 
   return (
     <>
       <PageHeader crumbs={['Library', 'Books']}>
-        <Button variant="primary" icon={Plus} disabled title="Adding books arrives in Lesson 23">
+        <Button variant="primary" icon={Plus} onClick={() => setAdding(true)}>
           Add book
         </Button>
       </PageHeader>
@@ -166,6 +195,18 @@ export function BooksPage() {
           Showing {rows.length} of {total}
         </footer>
       )}
+
+      {openId !== null && <BookDrawer bookId={openId} onClose={closeBook} />}
+      {adding && (
+        <AddBookDialog
+          nextId={nextId}
+          onClose={() => setAdding(false)}
+          onAdded={(book) => {
+            setAdding(false)
+            openBook(book.id)
+          }}
+        />
+      )}
     </>
   )
 }
@@ -190,11 +231,16 @@ function Th({ children, className = '' }: { children: ReactNode; className?: str
   return <th className={`px-2 py-2 text-left font-medium ${className}`}>{children}</th>
 }
 
-function BookRow({ book, borrower }: { book: Book; borrower?: Member }) {
+function BookRow({ book, borrower, onOpen }: { book: Book; borrower?: Member; onOpen: () => void }) {
   return (
-    <tr className="h-11 border-b border-line hover:bg-hover">
+    <tr onClick={onOpen} className="h-11 cursor-pointer border-b border-line hover:bg-hover">
       <td className="px-2 pl-5 font-mono text-xs text-fg-subtle">#{book.id}</td>
-      <td className="max-w-0 truncate px-2 font-medium">{book.title}</td>
+      <td className="max-w-0 truncate px-2 font-medium">
+        {/* A real button, so the row can be opened with the keyboard too. */}
+        <button type="button" onClick={onOpen} className="max-w-full truncate text-left hover:underline">
+          {book.title}
+        </button>
+      </td>
       <td className="truncate px-2 text-fg-muted">{book.author}</td>
       <td className="px-2 text-right font-mono text-fg-muted">{book.year}</td>
       <td className="px-2 text-right font-mono text-fg-muted">{book.pages}</td>
