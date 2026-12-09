@@ -1,10 +1,17 @@
 # Libris
 
-A small library manager written in Rust, with a command-line interface and
-an HTTP JSON API. Books, members and loans are stored as JSON files.
+A small library manager written in Rust, with a command-line interface, an
+HTTP JSON API and a web UI. Books, members and loans are stored as JSON files.
 
 It is also a learning project: a layered codebase that applies SOLID
 principles, design patterns and Rust best practices.
+
+## Quick start
+
+```bash
+cd web && npm install && npm run build && cd ..   # build the web UI once
+cargo run -- serve                                 # then open http://127.0.0.1:3000
+```
 
 ## Usage
 
@@ -23,17 +30,45 @@ cargo run -- return --loan 1
 | `add-member`, `list-members` | Manage members |
 | `lend`, `return` | Lend a book to a member and take it back (`--date YYYY-MM-DD` overrides today) |
 | `overdue` | List open loans past their due date, most overdue first |
-| `serve` | Start the HTTP API (see below) |
+| `serve` | Start the HTTP API and the web UI (see below) |
 
 Run `cargo run -- --help` for the options of each command.
 
 Data is saved in `./data` (`books.json`, `members.json`, `loans.json`).
 Use `--data-dir <DIR>` to keep it somewhere else.
 
+## Web UI
+
+A browser interface for everything the CLI does, in React and TypeScript
+(`web/`), styled after the Figma design in light and dark:
+
+- **Dashboard:** what needs attention first (overdue loans, loans due this
+  week, each with Return), key numbers, and the collection by status.
+- **Books:** a table with views (Available, On loan, Needs repair, Lost),
+  search by title or author, the current borrower, multi-select with bulk
+  actions, and a drawer per book with its loan history and actions.
+- **Loans** and **Overdue:** open, overdue and returned loans; lend and return.
+- **Members:** each member's open loans against their limit.
+- **⌘K / Ctrl+K:** a command palette to jump anywhere, open any book, or start
+  an action.
+
+`libris serve` serves the built UI from `web/dist` at `/` (change it with
+`--web-dir`). Without a build it serves the API only and says so. The UI only
+calls the API: every rule (what can be lent, repaired or removed) is checked
+by the Rust service, and the UI shows the server's message when it refuses.
+
+To work on the UI with instant reload, run the API and the Vite dev server
+side by side; `/api` is proxied to the Rust server:
+
+```bash
+cargo run -- serve              # API on :3000
+cd web && npm run dev           # UI on http://localhost:5173
+```
+
 ## HTTP API
 
 ```bash
-cargo run -- serve              # http://127.0.0.1:3000
+cargo run -- serve              # API at http://127.0.0.1:3000/api
 cargo run -- serve --port 8080
 ```
 
@@ -100,10 +135,10 @@ browser.
 ## Architecture
 
 ```
-CLI (src/cli) ----.
-                   +-> Service -> Repository (traits) -> Domain
-HTTP (src/web) ---'                     ^
-                          InMemory / Json implementations
+Web UI (web/) --HTTP--> HTTP API (src/web) --.
+                                              +-> Service -> Repository (traits) -> Domain
+                        CLI (src/cli) -------'                    ^
+                                                    InMemory / Json implementations
 ```
 
 | Layer | Responsibility |
@@ -112,9 +147,10 @@ HTTP (src/web) ---'                     ^
 | `repository/` | Storage behind traits, with in-memory and JSON implementations |
 | `service/` | `LibraryService`: use cases that involve several entities, such as lending a book |
 | `cli/` | Argument parsing with `clap` and output formatting, with no business rules |
-| `web/` | HTTP API with `axum`: routes, JSON request and response shapes, error-to-status mapping, with no business rules |
+| `src/web/` | HTTP API with `axum`: routes, JSON request and response shapes, error-to-status mapping, serving the built UI, with no business rules |
+| `web/` (front end) | React + TypeScript UI built with Vite and Tailwind; talks only to the HTTP API |
 
-`cli/` and `web/` live in the binary. The library crate (`src/lib.rs`) does
+`src/cli/` and `src/web/` live in the binary. The library crate (`src/lib.rs`) does
 not depend on either, or on `clap`, `axum` or `tokio`, so it can be reused,
 for example by an MCP server.
 
@@ -124,6 +160,14 @@ for example by an MCP server.
 cargo test                                  # unit, integration and doc tests
 cargo clippy --all-targets -- -D warnings   # lint
 cargo fmt --all                             # format
+
+cd web
+npm run check                               # tsc + oxlint + prettier + vitest
+npm run format                              # format the front end
+npm run build                               # production build into web/dist
 ```
+
+The pre-commit hooks run the Rust checks for Rust changes and `npm run check`
+for changes under `web/`.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/).
