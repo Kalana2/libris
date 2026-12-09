@@ -1,5 +1,8 @@
-# Continuous integration: the same checks as the pre-commit hooks, run by
-# GitHub on a clean machine for every pull request and every push to master.
+# Continuous integration: the pre-commit hooks, run by GitHub on a clean
+# machine for every pull request and every push to master.
+#
+# The checks themselves are defined once, in .pre-commit-config.yaml. CI runs
+# them by hook id, so the checks on your laptop and here can never drift apart.
 name: CI
 
 on:
@@ -16,6 +19,9 @@ concurrency:
 # The jobs only read the code. Nothing here may write to the repository.
 permissions:
   contents: read
+
+env:
+  PRE_COMMIT_VERSION: 4.7.0
 
 jobs:
   rust:
@@ -35,22 +41,26 @@ jobs:
       # minute instead of several.
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install pre-commit
+        run: |
+          pipx install "pre-commit==${PRE_COMMIT_VERSION}"
+          pre-commit validate-config .pre-commit-config.yaml
+
+      # `cargo-fmt` (which rewrites files) is skipped on purpose: CI only
+      # judges code, it never changes it. `cargo-fmt-check` reports instead.
       - name: Format
-        run: cargo fmt --all -- --check
+        run: pre-commit run cargo-fmt-check --all-files
 
       - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
+        run: pre-commit run cargo-clippy --all-files
 
       - name: Test
-        run: cargo test
+        run: pre-commit run cargo-test --all-files
 
   web:
     name: Web (types, lint, format, test, build)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: web
     steps:
       - uses: actions/checkout@v4
 
@@ -63,10 +73,16 @@ jobs:
       # `npm ci` installs exactly what package-lock.json says, and fails if
       # package.json and the lock file disagree.
       - name: Install
+        working-directory: web
         run: npm ci
 
-      - name: Check
-        run: npm run check
+      - name: Install pre-commit
+        run: pipx install "pre-commit==${PRE_COMMIT_VERSION}"
 
+      - name: Check
+        run: pre-commit run web-check --all-files
+
+      # Not a hook (too slow for every commit), but CI should prove it builds.
       - name: Build
+        working-directory: web
         run: npm run build

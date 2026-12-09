@@ -47,7 +47,7 @@ This is a **learning** repo. Follow these rules:
 | `rustfmt` | Formatting |
 | `clippy` | Linting (warnings are errors) |
 | `pre-commit` | Runs fmt, clippy and tests before every commit |
-| GitHub Actions (`.github/workflows/ci.yml`) | Runs the same checks on every pull request and push to `master`, on a clean machine |
+| GitHub Actions (`.github/workflows/ci.yml`) | Runs the pre-commit hooks (by id, so `.pre-commit-config.yaml` is the single list of checks) plus the web build, on a clean machine, for every pull request and push to `master` |
 | git | Version control with Conventional Commits |
 | Node 22 + npm | Front end tooling (`web/`) |
 | React 19 + TypeScript (strict) + Vite | Web UI |
