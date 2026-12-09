@@ -166,7 +166,12 @@ export function BooksPage() {
             className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-fg-subtle"
           />
           {text && (
-            <button type="button" onClick={() => setText('')} aria-label="Clear search" className="text-fg-subtle hover:text-fg">
+            <button
+              type="button"
+              onClick={() => setText('')}
+              aria-label="Clear search"
+              className="text-fg-subtle hover:text-fg"
+            >
               <X size={14} />
             </button>
           )}
@@ -211,7 +216,17 @@ export function BooksPage() {
   )
 }
 
-function ViewTab({ label, count, active, onClick }: { label: string; count?: number; active: boolean; onClick: () => void }) {
+function ViewTab({
+  label,
+  count,
+  active,
+  onClick,
+}: {
+  label: string
+  count?: number
+  active: boolean
+  onClick: () => void
+}) {
   return (
     <button
       type="button"
@@ -271,7 +286,15 @@ function SkeletonRows() {
   ))
 }
 
-function Message({ icon: Icon, title, children }: { icon: typeof Search; title: string; children: ReactNode }) {
+function Message({
+  icon: Icon,
+  title,
+  children,
+}: {
+  icon: typeof Search
+  title: string
+  children: ReactNode
+}) {
   return (
     <tr>
       <td colSpan={7} className="px-5 py-16 text-center">
@@ -284,4 +307,3 @@ function Message({ icon: Icon, title, children }: { icon: typeof Search; title: 
     </tr>
   )
 }
-

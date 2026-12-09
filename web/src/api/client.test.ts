@@ -47,7 +47,10 @@ describe('request', () => {
   })
 
   it('turns a network failure into a network_error', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))),
+    )
     await expect(request('GET', '/health')).rejects.toMatchObject({ status: 0, code: 'network_error' })
   })
 

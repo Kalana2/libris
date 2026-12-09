@@ -14,7 +14,17 @@ import { NavLink } from 'react-router'
 import { useBooks, useHealth, useLoans, useMembers, useOverdue } from '../hooks/queries'
 import { useTheme } from '../hooks/useTheme'
 
-function NavItem({ to, icon: Icon, label, count }: { to: string; icon: LucideIcon; label: string; count?: number }) {
+function NavItem({
+  to,
+  icon: Icon,
+  label,
+  count,
+}: {
+  to: string
+  icon: LucideIcon
+  label: string
+  count?: number
+}) {
   return (
     <NavLink
       to={to}
@@ -59,7 +69,9 @@ export function Sidebar() {
       >
         <Search size={16} />
         <span className="flex-1 text-left">Search</span>
-        <kbd className="rounded border border-line bg-subtle px-1 font-mono text-[11px] text-fg-muted">⌘K</kbd>
+        <kbd className="rounded border border-line bg-subtle px-1 font-mono text-[11px] text-fg-muted">
+          ⌘K
+        </kbd>
       </button>
 
       <nav className="flex flex-col gap-px">
@@ -87,7 +99,11 @@ export function Sidebar() {
           <span
             className={`size-2 rounded-full ${health.isError ? 'bg-danger' : health.data ? 'bg-success' : 'bg-line-strong'}`}
           />
-          {health.isError ? 'Server offline' : health.data ? `Connected · v${health.data.version}` : 'Connecting…'}
+          {health.isError
+            ? 'Server offline'
+            : health.data
+              ? `Connected · v${health.data.version}`
+              : 'Connecting…'}
         </div>
       </div>
     </aside>

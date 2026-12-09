@@ -18,7 +18,10 @@ export function AppShell() {
         <div className="flex min-w-0 flex-1 flex-col py-2 pr-2">
           <main className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-xs">
             {health.isError && (
-              <div role="alert" className="border-b border-line bg-danger-bg px-5 py-2 text-[13px] text-danger">
+              <div
+                role="alert"
+                className="border-b border-line bg-danger-bg px-5 py-2 text-[13px] text-danger"
+              >
                 Can't reach the Libris server. Start it with{' '}
                 <code className="font-mono">cargo run -- serve</code>.
               </div>

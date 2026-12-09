@@ -17,7 +17,13 @@ type ButtonProps = ComponentProps<'button'> & {
 }
 
 /** A 32px button. Accepts every normal `<button>` prop (`onClick`, `disabled`, ...). */
-export function Button({ variant = 'secondary', icon: Icon, className = '', children, ...rest }: ButtonProps) {
+export function Button({
+  variant = 'secondary',
+  icon: Icon,
+  className = '',
+  children,
+  ...rest
+}: ButtonProps) {
   return (
     <button
       type="button"

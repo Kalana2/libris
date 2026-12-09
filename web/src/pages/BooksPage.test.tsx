@@ -6,7 +6,14 @@ import { mockApi, renderApp } from '../test/render'
 
 const dune = { id: 1, title: 'Dune', author: 'Frank Herbert', year: 1965, pages: 412, status: 'borrowed' }
 const emma = { id: 2, title: 'Emma', author: 'Jane Austen', year: 1815, pages: 474, status: 'available' }
-const sapiens = { id: 3, title: 'Sapiens', author: 'Yuval Noah Harari', year: 2011, pages: 443, status: 'damaged' }
+const sapiens = {
+  id: 3,
+  title: 'Sapiens',
+  author: 'Yuval Noah Harari',
+  year: 2011,
+  pages: 443,
+  status: 'damaged',
+}
 
 const library = {
   '/health': { status: 'ok', version: '1.1.0' },
@@ -53,7 +60,10 @@ describe('Books page', () => {
 
     await userEvent.click(within(views).getByRole('button', { name: /Needs repair/ }))
     expect(titles()).toEqual(['Sapiens'])
-    expect(within(views).getByRole('button', { name: /Needs repair/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(within(views).getByRole('button', { name: /Needs repair/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
   })
 
   it('opens the view named in the URL', async () => {

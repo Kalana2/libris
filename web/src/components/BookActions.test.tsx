@@ -6,7 +6,14 @@ import { Reply, mockApi, renderApp, requests } from '../test/render'
 
 const dune = { id: 1, title: 'Dune', author: 'Frank Herbert', year: 1965, pages: 412, status: 'borrowed' }
 const emma = { id: 2, title: 'Emma', author: 'Jane Austen', year: 1815, pages: 474, status: 'available' }
-const sapiens = { id: 3, title: 'Sapiens', author: 'Yuval Noah Harari', year: 2011, pages: 443, status: 'damaged' }
+const sapiens = {
+  id: 3,
+  title: 'Sapiens',
+  author: 'Yuval Noah Harari',
+  year: 2011,
+  pages: 443,
+  status: 'damaged',
+}
 
 const library = {
   '/health': { status: 'ok', version: '1.1.0' },
@@ -14,7 +21,14 @@ const library = {
   '/members': [{ id: 1, name: 'Alice Perera', email: 'alice@example.com', borrow_limit: 3 }],
   '/loans': [
     { id: 1, book_id: 1, member_id: 1, loan_date: '2026-01-01', due_date: '2026-01-15', return_date: null },
-    { id: 2, book_id: 3, member_id: 1, loan_date: '2025-11-02', due_date: '2025-11-16', return_date: '2025-11-10' },
+    {
+      id: 2,
+      book_id: 3,
+      member_id: 1,
+      loan_date: '2025-11-02',
+      due_date: '2025-11-16',
+      return_date: '2025-11-10',
+    },
   ],
   '/loans/overdue': [],
 }

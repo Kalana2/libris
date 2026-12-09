@@ -13,7 +13,10 @@ const TONES: Record<Tone, string> = {
 export function Callout({ tone, title, children }: { tone: Tone; title: string; children?: ReactNode }) {
   const Icon = tone === 'info' ? Info : AlertTriangle
   return (
-    <div role={tone === 'danger' ? 'alert' : undefined} className={`flex gap-2.5 rounded-lg p-3 ${TONES[tone]}`}>
+    <div
+      role={tone === 'danger' ? 'alert' : undefined}
+      className={`flex gap-2.5 rounded-lg p-3 ${TONES[tone]}`}
+    >
       <Icon size={16} aria-hidden className="mt-0.5 shrink-0" />
       <div className="flex flex-col gap-0.5">
         <p className="text-[13px] font-semibold">{title}</p>

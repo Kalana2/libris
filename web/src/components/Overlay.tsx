@@ -52,7 +52,9 @@ export function Drawer({ title, eyebrow, onClose, children, footer }: OverlayPro
           </h2>
           {children}
         </div>
-        {footer && <footer className="flex items-center gap-2 border-t border-line px-4 py-3">{footer}</footer>}
+        {footer && (
+          <footer className="flex items-center gap-2 border-t border-line px-4 py-3">{footer}</footer>
+        )}
       </div>
     </div>
   )

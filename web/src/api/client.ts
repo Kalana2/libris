@@ -1,7 +1,17 @@
 // A small typed client for the Libris API. Every call either returns the
 // parsed JSON or throws an `ApiError`, so callers handle failures in one way.
 
-import type { ApiErrorBody, Book, Health, Loan, Member, NewBook, NewLoan, NewMember, OverdueLoan } from './types'
+import type {
+  ApiErrorBody,
+  Book,
+  Health,
+  Loan,
+  Member,
+  NewBook,
+  NewLoan,
+  NewMember,
+  OverdueLoan,
+} from './types'
 
 /**
  * An error from the API, or from failing to reach it.
@@ -84,5 +94,6 @@ export const api = {
   repair: (id: number) => request<Book>('POST', `/books/${id}/repair`),
   addMember: (member: NewMember) => request<Member>('POST', '/members', member),
   lend: (loan: NewLoan) => request<Loan>('POST', '/loans', loan),
-  returnLoan: (id: number, date?: string) => request<Loan>('POST', `/loans/${id}/return`, date ? { date } : {}),
+  returnLoan: (id: number, date?: string) =>
+    request<Loan>('POST', `/loans/${id}/return`, date ? { date } : {}),
 }

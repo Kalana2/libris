@@ -13,9 +13,15 @@ export const routes: RouteObject[] = [
     children: [
       { index: true, element: <Placeholder crumbs={['Dashboard']} title="Dashboard" lesson={24} /> },
       { path: 'books', element: <BooksPage /> },
-      { path: 'members', element: <Placeholder crumbs={['Library', 'Members']} title="Members" lesson={24} /> },
+      {
+        path: 'members',
+        element: <Placeholder crumbs={['Library', 'Members']} title="Members" lesson={24} />,
+      },
       { path: 'loans', element: <Placeholder crumbs={['Library', 'Loans']} title="Loans" lesson={24} /> },
-      { path: 'overdue', element: <Placeholder crumbs={['Library', 'Overdue']} title="Overdue" lesson={24} /> },
+      {
+        path: 'overdue',
+        element: <Placeholder crumbs={['Library', 'Overdue']} title="Overdue" lesson={24} />,
+      },
       { path: '*', element: <NotFound /> },
     ],
   },

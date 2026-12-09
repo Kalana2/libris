@@ -65,13 +65,45 @@ export function AddBookDialog({
       }
     >
       <form id={formId} onSubmit={submit} className="flex flex-col gap-4">
-        {error && <Callout tone="danger" title="Couldn't add the book">{error}</Callout>}
-        <Field label="Book ID" type="number" required value={form.id} onChange={set('id')} hint="Must be unique in the collection." />
-        <Field label="Title" required autoFocus value={form.title} onChange={set('title')} placeholder="Project Hail Mary" />
+        {error && (
+          <Callout tone="danger" title="Couldn't add the book">
+            {error}
+          </Callout>
+        )}
+        <Field
+          label="Book ID"
+          type="number"
+          required
+          value={form.id}
+          onChange={set('id')}
+          hint="Must be unique in the collection."
+        />
+        <Field
+          label="Title"
+          required
+          autoFocus
+          value={form.title}
+          onChange={set('title')}
+          placeholder="Project Hail Mary"
+        />
         <Field label="Author" required value={form.author} onChange={set('author')} placeholder="Andy Weir" />
         <div className="grid grid-cols-2 gap-4">
-          <Field label="Year" type="number" required value={form.year} onChange={set('year')} placeholder="2021" />
-          <Field label="Pages" type="number" required value={form.pages} onChange={set('pages')} placeholder="476" />
+          <Field
+            label="Year"
+            type="number"
+            required
+            value={form.year}
+            onChange={set('year')}
+            placeholder="2021"
+          />
+          <Field
+            label="Pages"
+            type="number"
+            required
+            value={form.pages}
+            onChange={set('pages')}
+            placeholder="476"
+          />
         </div>
       </form>
     </Dialog>

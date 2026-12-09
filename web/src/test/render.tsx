@@ -47,7 +47,9 @@ export function mockApi(responses: Record<string, Answer> | 'offline') {
     const key = `${method} ${path}` in responses ? `${method} ${path}` : method === 'GET' ? path : undefined
 
     if (key === undefined || !(key in responses)) {
-      return new Response(JSON.stringify({ error: 'route_not_found', message: 'no such endpoint' }), { status: 404 })
+      return new Response(JSON.stringify({ error: 'route_not_found', message: 'no such endpoint' }), {
+        status: 404,
+      })
     }
     let answer = responses[key]
     if (typeof answer === 'function') {

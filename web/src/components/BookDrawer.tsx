@@ -49,7 +49,11 @@ export function BookDrawer({ bookId, onClose }: { bookId: number; onClose: () =>
 
   if (!book) {
     return (
-      <Drawer title={books.isPending ? 'Loading…' : 'Book not found'} eyebrow={`Book #${bookId}`} onClose={onClose}>
+      <Drawer
+        title={books.isPending ? 'Loading…' : 'Book not found'}
+        eyebrow={`Book #${bookId}`}
+        onClose={onClose}
+      >
         {!books.isPending && <p className="mt-2 text-sm text-fg-muted">It may have been removed.</p>}
       </Drawer>
     )
@@ -102,28 +106,49 @@ export function BookDrawer({ bookId, onClose }: { bookId: number; onClose: () =>
       </p>
 
       {(canRepair || canDamage || canLose) && (
-      <div className="mt-5 flex flex-wrap gap-2">
-        {canRepair && (
-          <Button variant="primary" icon={Wrench} disabled={busy} onClick={() => run(repair.mutateAsync, `${book.title} repaired`)}>
-            Repair
-          </Button>
-        )}
-        {canDamage && (
-          <Button icon={AlertTriangle} disabled={busy} onClick={() => run(markDamaged.mutateAsync, `${book.title} marked as damaged`)}>
-            Mark damaged
-          </Button>
-        )}
-        {canLose && (
-          <Button icon={SearchX} disabled={busy} onClick={() => run(markLost.mutateAsync, `${book.title} marked as lost`)}>
-            Mark lost
-          </Button>
-        )}
-      </div>
+        <div className="mt-5 flex flex-wrap gap-2">
+          {canRepair && (
+            <Button
+              variant="primary"
+              icon={Wrench}
+              disabled={busy}
+              onClick={() => run(repair.mutateAsync, `${book.title} repaired`)}
+            >
+              Repair
+            </Button>
+          )}
+          {canDamage && (
+            <Button
+              icon={AlertTriangle}
+              disabled={busy}
+              onClick={() => run(markDamaged.mutateAsync, `${book.title} marked as damaged`)}
+            >
+              Mark damaged
+            </Button>
+          )}
+          {canLose && (
+            <Button
+              icon={SearchX}
+              disabled={busy}
+              onClick={() => run(markLost.mutateAsync, `${book.title} marked as lost`)}
+            >
+              Mark lost
+            </Button>
+          )}
+        </div>
       )}
 
       <div className="mt-5 flex flex-col gap-3">
-        {error && <Callout tone="danger" title="That didn't work">{error}</Callout>}
-        <StatusCallout book={book} openLoan={openLoan} member={openLoan && memberById.get(openLoan.member_id)} />
+        {error && (
+          <Callout tone="danger" title="That didn't work">
+            {error}
+          </Callout>
+        )}
+        <StatusCallout
+          book={book}
+          openLoan={openLoan}
+          member={openLoan && memberById.get(openLoan.member_id)}
+        />
       </div>
 
       <section className="mt-6">
@@ -169,7 +194,8 @@ function StatusCallout({ book, openLoan, member }: { book: Book; openLoan?: Loan
     case 'borrowed':
       return (
         <Callout tone="info" title={`On loan${member ? ` to ${member.name}` : ''}`}>
-          {openLoan && `Due ${formatDate(openLoan.due_date)}. `}It must be returned before its condition can change.
+          {openLoan && `Due ${formatDate(openLoan.due_date)}. `}It must be returned before its condition can
+          change.
         </Callout>
       )
     case 'damaged':
@@ -179,7 +205,11 @@ function StatusCallout({ book, openLoan, member }: { book: Book; openLoan?: Loan
         </Callout>
       )
     case 'lost':
-      return <Callout tone="warning" title="Marked as lost">It can't be lent. Remove it if it won't be found.</Callout>
+      return (
+        <Callout tone="warning" title="Marked as lost">
+          It can't be lent. Remove it if it won't be found.
+        </Callout>
+      )
     case 'available':
       return null
   }
