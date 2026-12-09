@@ -11,10 +11,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
 use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
 use libris::repository::{BookRepository, LoanRepository, MemberRepository};
 use libris::service::library::LibraryService;
+use tower_http::cors::CorsLayer;
 
 /// The one service every request shares. `Arc` lets many requests own it
 /// at once; `Mutex` lets only one of them use it at a time.
@@ -85,6 +87,19 @@ where
             post(handlers::return_book::<B, M, L>),
         )
         .with_state(state)
+        .layer(cors())
+}
+
+/// Front ends allowed to call the API from a browser: a dev server on the
+/// usual Vite port. Browsers block calls from any other web page, so a
+/// random site you visit cannot read or change your library.
+const ALLOWED_ORIGINS: [&str; 2] = ["http://localhost:5173", "http://127.0.0.1:5173"];
+
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(ALLOWED_ORIGINS.map(HeaderValue::from_static))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_headers([header::CONTENT_TYPE])
 }
 
 #[cfg(test)]
@@ -450,5 +465,37 @@ mod tests {
         let (status, body) = post(&app, "/api/books/9/damaged", json!({})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "book_not_found");
+    }
+
+    // ---------------- CORS
+
+    /// The browser's "may I?" request sent before a cross-origin POST.
+    async fn preflight(app: &Router, origin: &str) -> Option<String> {
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/books")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn dev_front_end_is_allowed() {
+        assert_eq!(
+            preflight(&app(), "http://localhost:5173").await.as_deref(),
+            Some("http://localhost:5173")
+        );
+    }
+
+    #[tokio::test]
+    async fn other_websites_are_not_allowed() {
+        assert_eq!(preflight(&app(), "https://evil.example").await, None);
     }
 }
