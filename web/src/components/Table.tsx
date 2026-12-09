@@ -103,7 +103,8 @@ export function PageTitle({
   children?: ReactNode
 }) {
   return (
-    <div className="flex flex-col gap-3 border-b border-line px-5 pt-5">
+    // Without tabs underneath, the title needs its own bottom padding.
+    <div className={`flex flex-col gap-3 border-b border-line px-5 pt-5 ${children ? '' : 'pb-4'}`}>
       <div className="flex items-baseline gap-2">
         <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
         <span className="font-mono text-sm text-fg-subtle">{count}</span>
