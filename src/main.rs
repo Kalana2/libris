@@ -1,4 +1,5 @@
 mod cli;
+mod mcp;
 mod web;
 
 use std::error::Error;
@@ -24,6 +25,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let Cli { data_dir, command } = cli;
     match command {
         TopCommand::Serve { port, web_dir } => web::serve(&data_dir, &web_dir, port),
+        TopCommand::Mcp => mcp::serve(&data_dir),
         TopCommand::Library(command) => {
             println!("{}", run_command(&data_dir, command)?);
             Ok(())

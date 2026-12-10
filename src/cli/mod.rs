@@ -29,6 +29,8 @@ pub enum TopCommand {
         #[arg(long, default_value = "web/dist")]
         web_dir: PathBuf,
     },
+    /// Serve the library to AI agents over MCP (stdio)
+    Mcp,
     #[command(flatten)]
     Library(Command),
 }
@@ -125,7 +127,7 @@ mod tests {
     fn library(cli: Cli) -> Command {
         match cli.command {
             TopCommand::Library(command) => command,
-            TopCommand::Serve { .. } => panic!("expected a library command"),
+            TopCommand::Serve { .. } | TopCommand::Mcp => panic!("expected a library command"),
         }
     }
 
@@ -224,6 +226,14 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["libris", "serve", "--port", "8080"]).unwrap();
         assert!(matches!(cli.command, TopCommand::Serve { port: 8080, .. }));
+    }
+
+    #[test]
+    fn parses_mcp() {
+        let cli = Cli::try_parse_from(["libris", "mcp"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::Mcp));
+        let cli = Cli::try_parse_from(["libris", "--data-dir", "x", "mcp"]).unwrap();
+        assert_eq!(cli.data_dir, PathBuf::from("x"));
     }
 
     #[test]
