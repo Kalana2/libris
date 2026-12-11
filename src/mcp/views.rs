@@ -207,3 +207,10 @@ impl MemberView {
 pub struct MemberList {
     pub members: Vec<MemberView>,
 }
+
+/// The result of `remove_book`: what was removed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemovedBook {
+    pub id: u32,
+    pub title: String,
+}

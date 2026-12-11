@@ -16,7 +16,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::NaiveDate;
-use libris::domain::book::{BookId, BookStatus};
+use libris::domain::book::{Book, BookId, BookStatus};
+use libris::domain::loan::LoanId;
+use libris::domain::member::{Member, MemberId};
 use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
 use libris::repository::{BookRepository, LoanRepository, MemberRepository};
 use libris::service::library::LibraryService;
@@ -29,14 +31,18 @@ use serde::Deserialize;
 
 use views::{
     BookDetails, BookList, BookView, Borrower, LibrarySummary, LoanList, LoanStatus, LoanView,
-    MemberList, MemberView, Status,
+    MemberList, MemberView, RemovedBook, Status,
 };
 
 /// What an agent is told about this server when it connects.
 const INSTRUCTIONS: &str = "Libris manages a small library: books, members and loans. \
 Start with library_summary for an overview. Use search_books to find books (by text and/or \
 status), get_book for one book's details and loan history, list_loans for who has what and \
-what is overdue, and list_members for borrowers. IDs in results can be passed to other tools.";
+what is overdue, and list_members for borrowers. IDs in results can be passed to other tools. \
+To change the library use add_book, add_member, lend_book, return_loan, mark_book_damaged, \
+repair_book, mark_book_lost and remove_book; the library enforces its own rules and explains \
+any refusal. Marking a book lost and removing a book cannot be undone: confirm with the user \
+first.";
 
 /// Most results a list tool returns when the caller doesn't say.
 const DEFAULT_LIMIT: usize = 25;
@@ -110,6 +116,62 @@ pub struct ListLoans {
     pub limit: Option<usize>,
 }
 
+/// Arguments of `add_book`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddBook {
+    /// A new, unused book ID. Leave out to use the next free one.
+    #[serde(default)]
+    pub id: Option<u32>,
+    pub title: String,
+    pub author: String,
+    /// Year of publication.
+    pub year: u16,
+    /// Number of pages, at least 1.
+    pub pages: u16,
+}
+
+/// Arguments of `add_member`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddMember {
+    /// A new, unused member ID. Leave out to use the next free one.
+    #[serde(default)]
+    pub id: Option<u32>,
+    pub name: String,
+    pub email: String,
+}
+
+/// Arguments of `lend_book`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LendBook {
+    pub book_id: u32,
+    pub member_id: u32,
+    /// The loan date (YYYY-MM-DD). Leave out for today. The book is due 14
+    /// days later.
+    #[serde(default)]
+    pub date: Option<NaiveDate>,
+}
+
+/// Arguments of `return_loan`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReturnLoan {
+    /// The loan's ID (from `list_loans` or a book's `borrower.loan_id`).
+    pub loan_id: u32,
+    /// The return date (YYYY-MM-DD). Leave out for today.
+    #[serde(default)]
+    pub date: Option<NaiveDate>,
+}
+
+/// Arguments of the tools that act on one book.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BookRef {
+    pub book_id: u32,
+}
+
+/// One past the highest ID in use: the default ID for something new.
+fn next_id(ids: impl Iterator<Item = u32>) -> u32 {
+    ids.max().map_or(1, |max| max.saturating_add(1))
+}
+
 /// The requested list size, defaulted and capped.
 fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
@@ -137,6 +199,20 @@ where
     /// Libris code does not panic, and every write replaces a whole value.
     fn lock(&self) -> MutexGuard<'_, LibraryService<B, M, L>> {
         self.service.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs one change on a book through the service, then returns the book
+    /// as it is now. Shared by the damaged, repair and lost tools.
+    fn change_book(
+        &self,
+        book_id: u32,
+        change: impl FnOnce(&mut LibraryService<B, M, L>, BookId) -> Result<(), libris::LibrisError>,
+    ) -> Result<Json<BookView>, String> {
+        let mut service = self.lock();
+        let id = BookId(book_id);
+        change(&mut service, id).map_err(|e| e.to_string())?;
+        let book = service.get_book(id).map_err(|e| e.to_string())?;
+        Ok(Json(book_view(&service, book)))
     }
 }
 
@@ -181,6 +257,30 @@ where
         .collect()
 }
 
+/// One book as the model sees it, with its current borrower if any.
+fn book_view<B, M, L>(service: &LibraryService<B, M, L>, book: &Book) -> BookView
+where
+    B: BookRepository,
+    M: MemberRepository,
+    L: LoanRepository,
+{
+    let borrower = borrowers(&loan_views(service, today())).remove(&book.id().0);
+    BookView::new(book, borrower)
+}
+
+/// One loan as the model sees it.
+fn loan_view<B, M, L>(service: &LibraryService<B, M, L>, id: LoanId) -> Result<LoanView, String>
+where
+    B: BookRepository,
+    M: MemberRepository,
+    L: LoanRepository,
+{
+    loan_views(service, today())
+        .into_iter()
+        .find(|l| l.loan_id == id.0)
+        .ok_or_else(|| format!("loan {} not found", id.0))
+}
+
 /// For each book on loan right now, who has it.
 fn borrowers(loans: &[LoanView]) -> HashMap<u32, Borrower> {
     loans
@@ -208,7 +308,11 @@ where
     #[tool(
         description = "Get an overview of the library: how many books there are in each state \
 (available, on loan, damaged, lost), how many members, and how many loans are overdue today.",
-        annotations(title = "Library summary", read_only_hint = true)
+        annotations(
+            title = "Library summary",
+            read_only_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn library_summary(&self) -> Result<Json<LibrarySummary>, String> {
         let service = self.lock();
@@ -231,7 +335,7 @@ where
         description = "Find books by text in the title or author (case-insensitive) and/or by \
 state. Each book says who has it and when it is due, if it is on loan. With no arguments, \
 lists all books (up to the limit).",
-        annotations(title = "Search books", read_only_hint = true)
+        annotations(title = "Search books", read_only_hint = true, open_world_hint = false)
     )]
     async fn search_books(
         &self,
@@ -266,7 +370,7 @@ lists all books (up to the limit).",
 
     #[tool(
         description = "Get one book by ID: its details, who has it now, and its full loan history.",
-        annotations(title = "Get book", read_only_hint = true)
+        annotations(title = "Get book", read_only_hint = true, open_world_hint = false)
     )]
     async fn get_book(
         &self,
@@ -293,7 +397,7 @@ lists all books (up to the limit).",
         description = "List loans with the book title and member name. `which` picks open \
 (not returned, the default), overdue, returned or all. Overdue loans come first, most days \
 late first. `as_of` judges lateness on another date (YYYY-MM-DD).",
-        annotations(title = "List loans", read_only_hint = true)
+        annotations(title = "List loans", read_only_hint = true, open_world_hint = false)
     )]
     async fn list_loans(
         &self,
@@ -337,7 +441,7 @@ late first. `as_of` judges lateness on another date (YYYY-MM-DD).",
     #[tool(
         description = "List every member with their borrowing limit and how many books they have \
 right now, and how many of those are overdue.",
-        annotations(title = "List members", read_only_hint = true)
+        annotations(title = "List members", read_only_hint = true, open_world_hint = false)
     )]
     async fn list_members(&self) -> Result<Json<MemberList>, String> {
         let service = self.lock();
@@ -356,6 +460,199 @@ right now, and how many of those are overdue.",
             })
             .collect();
         Ok(Json(MemberList { members }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Writes. Each one calls a `LibraryService` method, which enforces every
+    // rule; a refusal comes back as a tool error with the service's reason.
+    // The hints tell agent apps which actions need the user's confirmation.
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        description = "Add a book to the collection. It starts as available. Returns the new book.",
+        annotations(
+            title = "Add book",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn add_book(
+        &self,
+        Parameters(args): Parameters<AddBook>,
+    ) -> Result<Json<BookView>, String> {
+        let mut service = self.lock();
+        let id = args
+            .id
+            .unwrap_or_else(|| next_id(service.list_books().iter().map(|b| b.id().0)));
+        // The builder checks the book (title, author, pages), as for the CLI and web.
+        let book = Book::builder()
+            .id(BookId(id))
+            .title(args.title)
+            .author(args.author)
+            .year(args.year)
+            .pages(args.pages)
+            .build()
+            .map_err(|e| e.to_string())?;
+        service.add_book(book).map_err(|e| e.to_string())?;
+        let book = service.get_book(BookId(id)).map_err(|e| e.to_string())?;
+        Ok(Json(book_view(&service, book)))
+    }
+
+    #[tool(
+        description = "Register a member who can borrow books. Returns the new member.",
+        annotations(
+            title = "Add member",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn add_member(
+        &self,
+        Parameters(args): Parameters<AddMember>,
+    ) -> Result<Json<MemberView>, String> {
+        let mut service = self.lock();
+        let id = args
+            .id
+            .unwrap_or_else(|| next_id(service.list_members().iter().map(|m| m.id().0)));
+        let member = Member::new(MemberId(id), args.name, args.email).map_err(|e| e.to_string())?;
+        service.add_member(member).map_err(|e| e.to_string())?;
+        let view = service
+            .list_members()
+            .into_iter()
+            .find(|m| m.id().0 == id)
+            .map(|m| MemberView::new(m, 0, 0))
+            .ok_or_else(|| format!("member {id} not found"))?;
+        Ok(Json(view))
+    }
+
+    #[tool(
+        description = "Lend an available book to a member. The loan is due 14 days after the loan \
+date. Returns the new loan; its loan_id is needed to return the book.",
+        annotations(
+            title = "Lend book",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn lend_book(
+        &self,
+        Parameters(args): Parameters<LendBook>,
+    ) -> Result<Json<LoanView>, String> {
+        let mut service = self.lock();
+        let id = service
+            .lend_book(
+                BookId(args.book_id),
+                MemberId(args.member_id),
+                args.date.unwrap_or_else(today),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Json(loan_view(&service, id)?))
+    }
+
+    #[tool(
+        description = "Return a loaned book, closing the loan and making the book available again.",
+        annotations(
+            title = "Return book",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn return_loan(
+        &self,
+        Parameters(args): Parameters<ReturnLoan>,
+    ) -> Result<Json<LoanView>, String> {
+        let mut service = self.lock();
+        let id = LoanId(args.loan_id);
+        service
+            .return_book(id, args.date.unwrap_or_else(today))
+            .map_err(|e| e.to_string())?;
+        Ok(Json(loan_view(&service, id)?))
+    }
+
+    #[tool(
+        description = "Mark a book as damaged so it can't be lent until repaired. A book on loan \
+must be returned first.",
+        annotations(
+            title = "Mark book damaged",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn mark_book_damaged(
+        &self,
+        Parameters(args): Parameters<BookRef>,
+    ) -> Result<Json<BookView>, String> {
+        self.change_book(args.book_id, |s, id| s.mark_book_damaged(id))
+    }
+
+    #[tool(
+        description = "Repair a damaged book, making it available again.",
+        annotations(
+            title = "Repair book",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn repair_book(
+        &self,
+        Parameters(args): Parameters<BookRef>,
+    ) -> Result<Json<BookView>, String> {
+        self.change_book(args.book_id, |s, id| s.repair_book(id))
+    }
+
+    #[tool(
+        description = "Mark a book as lost. This cannot be undone: confirm with the user first. A \
+book on loan must be returned first.",
+        annotations(
+            title = "Mark book lost",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn mark_book_lost(
+        &self,
+        Parameters(args): Parameters<BookRef>,
+    ) -> Result<Json<BookView>, String> {
+        self.change_book(args.book_id, |s, id| s.mark_book_lost(id))
+    }
+
+    #[tool(
+        description = "Remove a book from the collection for good. This cannot be undone: confirm \
+with the user first. A book on loan cannot be removed.",
+        annotations(
+            title = "Remove book",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn remove_book(
+        &self,
+        Parameters(args): Parameters<BookRef>,
+    ) -> Result<Json<RemovedBook>, String> {
+        let book = self
+            .lock()
+            .remove_book(BookId(args.book_id))
+            .map_err(|e| e.to_string())?;
+        Ok(Json(RemovedBook {
+            id: book.id().0,
+            title: book.title().to_string(),
+        }))
     }
 }
 
@@ -536,30 +833,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_the_read_tools_marked_read_only_with_schemas() {
+    async fn every_tool_declares_its_effects() {
         let mut wire = Wire::start().await;
         let reply = wire.request(2, "tools/list", json!({})).await;
         let tools = reply["result"]["tools"].as_array().unwrap();
-        let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            [
-                "get_book",
-                "library_summary",
-                "list_loans",
-                "list_members",
-                "search_books"
-            ]
-        );
-        for tool in tools {
-            assert_eq!(
-                tool["annotations"]["readOnlyHint"], true,
-                "{}",
-                tool["name"]
-            );
-            assert_eq!(tool["inputSchema"]["type"], "object");
+        let hints = |name: &str| {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let a = &tool["annotations"];
+            assert_eq!(a["openWorldHint"], false, "{name} only touches the library");
+            (a["readOnlyHint"].as_bool(), a["destructiveHint"].as_bool())
+        };
+        // Reads: read-only (destructiveHint is meaningless for them).
+        for name in [
+            "library_summary",
+            "search_books",
+            "get_book",
+            "list_loans",
+            "list_members",
+        ] {
+            assert_eq!(hints(name).0, Some(true), "{name}");
         }
+        // Writes that Libris itself can undo: not destructive.
+        for name in [
+            "add_book",
+            "add_member",
+            "lend_book",
+            "return_loan",
+            "mark_book_damaged",
+            "repair_book",
+        ] {
+            assert_eq!(hints(name), (Some(false), Some(false)), "{name}");
+        }
+        // Writes that cannot be undone: destructive, so agent apps ask first.
+        for name in ["mark_book_lost", "remove_book"] {
+            assert_eq!(hints(name), (Some(false), Some(true)), "{name}");
+        }
+        assert_eq!(tools.len(), 13);
+
         let summary = tools
             .iter()
             .find(|t| t["name"] == "library_summary")
@@ -713,5 +1023,152 @@ mod tests {
             .await;
         assert!(reply["error"].is_object());
         assert!(reply.get("result").is_none());
+    }
+
+    // ---------------- Writes
+
+    #[tokio::test]
+    async fn add_book_picks_the_next_free_id_and_validates() {
+        let s = server();
+        let args = AddBook {
+            id: None,
+            title: "Project Hail Mary".into(),
+            author: "Andy Weir".into(),
+            year: 2021,
+            pages: 476,
+        };
+        let Json(book) = s.add_book(Parameters(args)).await.unwrap();
+        assert_eq!((book.id, book.status), (4, Status::Available));
+
+        let zero_pages = AddBook {
+            id: None,
+            title: "X".into(),
+            author: "Y".into(),
+            year: 2000,
+            pages: 0,
+        };
+        let Err(error) = s.add_book(Parameters(zero_pages)).await else {
+            panic!("a book with zero pages must be refused");
+        };
+        assert_eq!(error, "book must have at least one page");
+    }
+
+    #[tokio::test]
+    async fn add_member_validates_like_the_cli() {
+        let s = server();
+        let ok = AddMember {
+            id: None,
+            name: "Nimal".into(),
+            email: "nimal@example.com".into(),
+        };
+        let Json(member) = s.add_member(Parameters(ok)).await.unwrap();
+        assert_eq!((member.id, member.borrow_limit), (2, 3));
+
+        let bad = AddMember {
+            id: None,
+            name: "Kasun".into(),
+            email: "nope".into(),
+        };
+        let Err(error) = s.add_member(Parameters(bad)).await else {
+            panic!("an email without @ must be refused");
+        };
+        assert_eq!(error, "email must contain '@'");
+    }
+
+    #[tokio::test]
+    async fn lend_then_return_round_trip() {
+        let s = server();
+        let lend = LendBook {
+            book_id: 2,
+            member_id: 1,
+            date: NaiveDate::from_ymd_opt(2026, 3, 1),
+        };
+        let Json(loan) = s.lend_book(Parameters(lend)).await.unwrap();
+        assert_eq!(loan.book_title, "Emma");
+        assert_eq!(loan.due_date, NaiveDate::from_ymd_opt(2026, 3, 15).unwrap());
+
+        let back = ReturnLoan {
+            loan_id: loan.loan_id,
+            date: NaiveDate::from_ymd_opt(2026, 3, 10),
+        };
+        let Json(closed) = s.return_loan(Parameters(back)).await.unwrap();
+        assert_eq!(closed.status, LoanStatus::Returned);
+
+        let again = ReturnLoan {
+            loan_id: loan.loan_id,
+            date: None,
+        };
+        let Err(error) = s.return_loan(Parameters(again)).await else {
+            panic!("returning twice must be refused");
+        };
+        assert_eq!(error, "loan is already returned");
+    }
+
+    #[tokio::test]
+    async fn lending_a_borrowed_book_explains_why_not() {
+        let lend = LendBook {
+            book_id: 1,
+            member_id: 1,
+            date: None,
+        };
+        let Err(error) = server().lend_book(Parameters(lend)).await else {
+            panic!("Dune is already on loan");
+        };
+        assert_eq!(error, "book is already borrowed");
+    }
+
+    #[tokio::test]
+    async fn damage_repair_and_lose_follow_the_service_rules() {
+        let s = server();
+        let Json(book) = s
+            .repair_book(Parameters(BookRef { book_id: 3 }))
+            .await
+            .unwrap();
+        assert_eq!(book.status, Status::Available);
+        let Json(book) = s
+            .mark_book_damaged(Parameters(BookRef { book_id: 3 }))
+            .await
+            .unwrap();
+        assert_eq!(book.status, Status::Damaged);
+        let Json(book) = s
+            .mark_book_lost(Parameters(BookRef { book_id: 3 }))
+            .await
+            .unwrap();
+        assert_eq!(book.status, Status::Lost);
+
+        // Dune is on loan: it must come back before its condition changes.
+        let Err(error) = s.mark_book_lost(Parameters(BookRef { book_id: 1 })).await else {
+            panic!("a borrowed book can't be marked lost");
+        };
+        assert_eq!(error, "book 1 is still on loan");
+    }
+
+    #[tokio::test]
+    async fn remove_book_refuses_a_book_on_loan() {
+        let s = server();
+        let Json(removed) = s
+            .remove_book(Parameters(BookRef { book_id: 2 }))
+            .await
+            .unwrap();
+        assert_eq!(removed.title, "Emma");
+        let Err(error) = s.remove_book(Parameters(BookRef { book_id: 1 })).await else {
+            panic!("Dune is on loan");
+        };
+        assert_eq!(error, "book 1 is still on loan");
+    }
+
+    #[tokio::test]
+    async fn a_write_is_visible_to_the_next_read() {
+        let mut wire = Wire::start().await;
+        let call =
+            |id: u32, name: &str, args: Value| (id, json!({ "name": name, "arguments": args }));
+        let (id, params) = call(2, "lend_book", json!({ "book_id": 2, "member_id": 1 }));
+        let lent = wire.request(id, "tools/call", params).await;
+        assert_eq!(lent["result"]["isError"], false);
+        let (id, params) = call(3, "get_book", json!({ "book_id": 2 }));
+        let book = wire.request(id, "tools/call", params).await;
+        let content = &book["result"]["structuredContent"]["book"];
+        assert_eq!(content["status"], "borrowed");
+        assert_eq!(content["borrower"]["name"], "Alice");
     }
 }
