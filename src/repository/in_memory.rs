@@ -28,8 +28,11 @@ impl BookRepository for InMemoryBookRepository {
         Ok(())
     }
 
-    fn get(&self, id: BookId) -> Result<&Book, LibrisError> {
-        self.books.get(&id).ok_or(LibrisError::BookNotFound(id))
+    fn get(&self, id: BookId) -> Result<Book, LibrisError> {
+        self.books
+            .get(&id)
+            .cloned()
+            .ok_or(LibrisError::BookNotFound(id))
     }
 
     fn update(&mut self, book: Book) -> Result<(), LibrisError> {
@@ -47,8 +50,8 @@ impl BookRepository for InMemoryBookRepository {
         self.books.remove(&id).ok_or(LibrisError::BookNotFound(id))
     }
 
-    fn list(&self) -> Vec<&Book> {
-        let mut books: Vec<&Book> = self.books.values().collect();
+    fn list(&self) -> Vec<Book> {
+        let mut books: Vec<Book> = self.books.values().cloned().collect();
         books.sort_by_key(|b| b.id().0);
         books
     }
@@ -76,8 +79,11 @@ impl MemberRepository for InMemoryMemberRepository {
         Ok(())
     }
 
-    fn get(&self, id: MemberId) -> Result<&Member, LibrisError> {
-        self.members.get(&id).ok_or(LibrisError::MemberNotFound(id))
+    fn get(&self, id: MemberId) -> Result<Member, LibrisError> {
+        self.members
+            .get(&id)
+            .cloned()
+            .ok_or(LibrisError::MemberNotFound(id))
     }
 
     fn update(&mut self, member: Member) -> Result<(), LibrisError> {
@@ -97,8 +103,8 @@ impl MemberRepository for InMemoryMemberRepository {
             .ok_or(LibrisError::MemberNotFound(id))
     }
 
-    fn list(&self) -> Vec<&Member> {
-        let mut members: Vec<&Member> = self.members.values().collect();
+    fn list(&self) -> Vec<Member> {
+        let mut members: Vec<Member> = self.members.values().cloned().collect();
         members.sort_by_key(|m| m.id().0);
         members
     }
@@ -126,8 +132,11 @@ impl LoanRepository for InMemoryLoanRepository {
         Ok(())
     }
 
-    fn get(&self, id: LoanId) -> Result<&Loan, LibrisError> {
-        self.loans.get(&id).ok_or(LibrisError::LoanNotFound(id))
+    fn get(&self, id: LoanId) -> Result<Loan, LibrisError> {
+        self.loans
+            .get(&id)
+            .cloned()
+            .ok_or(LibrisError::LoanNotFound(id))
     }
 
     fn update(&mut self, loan: Loan) -> Result<(), LibrisError> {
@@ -141,8 +150,8 @@ impl LoanRepository for InMemoryLoanRepository {
         }
     }
 
-    fn list(&self) -> Vec<&Loan> {
-        let mut loans: Vec<&Loan> = self.loans.values().collect();
+    fn list(&self) -> Vec<Loan> {
+        let mut loans: Vec<Loan> = self.loans.values().cloned().collect();
         loans.sort_by_key(|l| l.id().0);
         loans
     }

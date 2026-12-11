@@ -224,12 +224,7 @@ impl JsonBookRepository {
     }
 
     fn save(&self) -> Result<(), LibrisError> {
-        let records: Vec<BookRecord> = self
-            .inner
-            .list()
-            .into_iter()
-            .map(BookRecord::from)
-            .collect();
+        let records: Vec<BookRecord> = self.inner.list().iter().map(BookRecord::from).collect();
         save_records(&self.path, &records)
     }
 }
@@ -240,7 +235,7 @@ impl BookRepository for JsonBookRepository {
         self.save()
     }
 
-    fn get(&self, id: BookId) -> Result<&Book, LibrisError> {
+    fn get(&self, id: BookId) -> Result<Book, LibrisError> {
         self.inner.get(id)
     }
 
@@ -255,7 +250,7 @@ impl BookRepository for JsonBookRepository {
         Ok(book)
     }
 
-    fn list(&self) -> Vec<&Book> {
+    fn list(&self) -> Vec<Book> {
         self.inner.list()
     }
 }
@@ -280,12 +275,7 @@ impl JsonMemberRepository {
     }
 
     fn save(&self) -> Result<(), LibrisError> {
-        let records: Vec<MemberRecord> = self
-            .inner
-            .list()
-            .into_iter()
-            .map(MemberRecord::from)
-            .collect();
+        let records: Vec<MemberRecord> = self.inner.list().iter().map(MemberRecord::from).collect();
         save_records(&self.path, &records)
     }
 }
@@ -296,7 +286,7 @@ impl MemberRepository for JsonMemberRepository {
         self.save()
     }
 
-    fn get(&self, id: MemberId) -> Result<&Member, LibrisError> {
+    fn get(&self, id: MemberId) -> Result<Member, LibrisError> {
         self.inner.get(id)
     }
 
@@ -311,7 +301,7 @@ impl MemberRepository for JsonMemberRepository {
         Ok(member)
     }
 
-    fn list(&self) -> Vec<&Member> {
+    fn list(&self) -> Vec<Member> {
         self.inner.list()
     }
 }
@@ -336,12 +326,7 @@ impl JsonLoanRepository {
     }
 
     fn save(&self) -> Result<(), LibrisError> {
-        let records: Vec<LoanRecord> = self
-            .inner
-            .list()
-            .into_iter()
-            .map(LoanRecord::from)
-            .collect();
+        let records: Vec<LoanRecord> = self.inner.list().iter().map(LoanRecord::from).collect();
         save_records(&self.path, &records)
     }
 }
@@ -352,7 +337,7 @@ impl LoanRepository for JsonLoanRepository {
         self.save()
     }
 
-    fn get(&self, id: LoanId) -> Result<&Loan, LibrisError> {
+    fn get(&self, id: LoanId) -> Result<Loan, LibrisError> {
         self.inner.get(id)
     }
 
@@ -361,7 +346,7 @@ impl LoanRepository for JsonLoanRepository {
         self.save()
     }
 
-    fn list(&self) -> Vec<&Loan> {
+    fn list(&self) -> Vec<Loan> {
         self.inner.list()
     }
 }
@@ -401,7 +386,7 @@ mod tests {
         let reopened = JsonBookRepository::open(&path).unwrap();
         let ids: Vec<u32> = reopened.list().iter().map(|b| b.id().0).collect();
         assert_eq!(ids, vec![1, 2]);
-        assert_eq!(reopened.get(BookId(1)).unwrap(), &book(1));
+        assert_eq!(reopened.get(BookId(1)).unwrap(), book(1));
     }
 
     #[test]
@@ -540,7 +525,7 @@ mod tests {
         let reopened = JsonMemberRepository::open(&path).unwrap();
         let ids: Vec<u32> = reopened.list().iter().map(|m| m.id().0).collect();
         assert_eq!(ids, vec![1, 2]);
-        assert_eq!(reopened.get(MemberId(1)).unwrap(), &member(1));
+        assert_eq!(reopened.get(MemberId(1)).unwrap(), member(1));
     }
 
     #[test]
@@ -590,7 +575,7 @@ mod tests {
 
         let reopened = JsonLoanRepository::open(&path).unwrap();
         assert_eq!(reopened.list().len(), 2);
-        assert_eq!(reopened.get(LoanId(1)).unwrap(), &loan(1));
+        assert_eq!(reopened.get(LoanId(1)).unwrap(), loan(1));
         assert_eq!(
             reopened.get(LoanId(2)).unwrap().return_date(),
             Some(date(2026, 1, 5))

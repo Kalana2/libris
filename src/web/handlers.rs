@@ -69,7 +69,7 @@ where
         Some(text) => service.find_books(text),
         None => service.list_books(),
     };
-    Json(books.into_iter().map(BookDto::from).collect())
+    Json(books.iter().map(BookDto::from).collect())
 }
 
 /// `GET /api/books/{id}`
@@ -84,7 +84,7 @@ where
 {
     let service = lock(&state);
     let book = service.get_book(BookId(id))?;
-    Ok(Json(BookDto::from(book)))
+    Ok(Json(BookDto::from(&book)))
 }
 
 /// `GET /api/members`
@@ -95,13 +95,7 @@ where
     L: LoanRepository + Send + 'static,
 {
     let service = lock(&state);
-    Json(
-        service
-            .list_members()
-            .into_iter()
-            .map(MemberDto::from)
-            .collect(),
-    )
+    Json(service.list_members().iter().map(MemberDto::from).collect())
 }
 
 /// `GET /api/loans`
@@ -112,7 +106,7 @@ where
     L: LoanRepository + Send + 'static,
 {
     let service = lock(&state);
-    Json(service.loans().into_iter().map(LoanDto::from).collect())
+    Json(service.loans().iter().map(LoanDto::from).collect())
 }
 
 /// `GET /api/loans/{id}`
@@ -127,7 +121,7 @@ where
 {
     let service = lock(&state);
     let loan = service.get_loan(LoanId(id))?;
-    Ok(Json(LoanDto::from(loan)))
+    Ok(Json(LoanDto::from(&loan)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,7 +145,7 @@ where
         service
             .overdue_loans(today)
             .into_iter()
-            .map(|(loan, days)| OverdueDto::new(loan, days))
+            .map(|(loan, days)| OverdueDto::new(&loan, days))
             .collect(),
     )
 }
@@ -261,7 +255,7 @@ where
         date_or_today(new.date),
     )?;
     let loan = service.get_loan(id)?;
-    Ok((StatusCode::CREATED, Json(LoanDto::from(loan))))
+    Ok((StatusCode::CREATED, Json(LoanDto::from(&loan))))
 }
 
 /// Body of `POST /api/loans/{id}/return`. Send `{}` to return it today.
@@ -285,7 +279,7 @@ where
     let mut service = lock(&state);
     service.return_book(LoanId(id), date_or_today(body.date))?;
     let loan = service.get_loan(LoanId(id))?;
-    Ok(Json(LoanDto::from(loan)))
+    Ok(Json(LoanDto::from(&loan)))
 }
 
 /// `POST /api/books/{id}/lost`: 200 with the updated book.
@@ -300,7 +294,7 @@ where
 {
     let mut service = lock(&state);
     service.mark_book_lost(BookId(id))?;
-    Ok(Json(BookDto::from(service.get_book(BookId(id))?)))
+    Ok(Json(BookDto::from(&service.get_book(BookId(id))?)))
 }
 
 /// `POST /api/books/{id}/damaged`: 200 with the updated book.
@@ -315,7 +309,7 @@ where
 {
     let mut service = lock(&state);
     service.mark_book_damaged(BookId(id))?;
-    Ok(Json(BookDto::from(service.get_book(BookId(id))?)))
+    Ok(Json(BookDto::from(&service.get_book(BookId(id))?)))
 }
 
 /// `POST /api/books/{id}/repair`: 200 with the updated book.
@@ -330,5 +324,5 @@ where
 {
     let mut service = lock(&state);
     service.repair_book(BookId(id))?;
-    Ok(Json(BookDto::from(service.get_book(BookId(id))?)))
+    Ok(Json(BookDto::from(&service.get_book(BookId(id))?)))
 }

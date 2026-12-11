@@ -212,7 +212,7 @@ where
         let id = BookId(book_id);
         change(&mut service, id).map_err(|e| e.to_string())?;
         let book = service.get_book(id).map_err(|e| e.to_string())?;
-        Ok(Json(book_view(&service, book)))
+        Ok(Json(book_view(&service, &book)))
     }
 }
 
@@ -252,7 +252,7 @@ where
                 .get(&loan.member_id().0)
                 .cloned()
                 .unwrap_or_else(|| format!("(member #{})", loan.member_id().0));
-            LoanView::new(loan, title, name, late.get(&loan.id().0).copied())
+            LoanView::new(&loan, title, name, late.get(&loan.id().0).copied())
         })
         .collect()
 }
@@ -388,7 +388,7 @@ lists all books (up to the limit).",
         loans.sort_by_key(|l| std::cmp::Reverse(l.loan_date));
         let borrower = borrowers(&loans).remove(&args.book_id);
         Ok(Json(BookDetails {
-            book: BookView::new(book, borrower),
+            book: BookView::new(&book, borrower),
             loans,
         }))
     }
@@ -456,7 +456,7 @@ right now, and how many of those are overdue.",
                     .filter(|l| l.status != LoanStatus::Returned)
                     .count();
                 let overdue = theirs.filter(|l| l.status == LoanStatus::Overdue).count();
-                MemberView::new(m, open, overdue)
+                MemberView::new(&m, open, overdue)
             })
             .collect();
         Ok(Json(MemberList { members }))
@@ -497,7 +497,7 @@ right now, and how many of those are overdue.",
             .map_err(|e| e.to_string())?;
         service.add_book(book).map_err(|e| e.to_string())?;
         let book = service.get_book(BookId(id)).map_err(|e| e.to_string())?;
-        Ok(Json(book_view(&service, book)))
+        Ok(Json(book_view(&service, &book)))
     }
 
     #[tool(
@@ -524,7 +524,7 @@ right now, and how many of those are overdue.",
             .list_members()
             .into_iter()
             .find(|m| m.id().0 == id)
-            .map(|m| MemberView::new(m, 0, 0))
+            .map(|m| MemberView::new(&m, 0, 0))
             .ok_or_else(|| format!("member {id} not found"))?;
         Ok(Json(view))
     }

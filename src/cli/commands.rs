@@ -112,7 +112,7 @@ where
 }
 
 /// One line per book with its status, or `empty` when there are none.
-fn book_lines(books: &[&Book], empty: &str) -> String {
+fn book_lines(books: &[Book], empty: &str) -> String {
     if books.is_empty() {
         return empty.to_string();
     }

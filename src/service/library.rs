@@ -47,31 +47,31 @@ where
     }
 
     /// All books, ordered by ID.
-    pub fn list_books(&self) -> Vec<&Book> {
+    pub fn list_books(&self) -> Vec<Book> {
         self.books.list()
     }
 
     /// One book by ID.
-    pub fn get_book(&self, id: BookId) -> Result<&Book, LibrisError> {
+    pub fn get_book(&self, id: BookId) -> Result<Book, LibrisError> {
         self.books.get(id)
     }
 
     /// All members, ordered by ID.
-    pub fn list_members(&self) -> Vec<&Member> {
+    pub fn list_members(&self) -> Vec<Member> {
         self.members.list()
     }
 
     /// All loans, ordered by ID.
-    pub fn loans(&self) -> Vec<&Loan> {
+    pub fn loans(&self) -> Vec<Loan> {
         self.loans.list()
     }
 
-    pub fn get_loan(&self, id: LoanId) -> Result<&Loan, LibrisError> {
+    pub fn get_loan(&self, id: LoanId) -> Result<Loan, LibrisError> {
         self.loans.get(id)
     }
 
     /// Books whose title or author contains `text`, ignoring case.
-    pub fn find_books(&self, text: &str) -> Vec<&Book> {
+    pub fn find_books(&self, text: &str) -> Vec<Book> {
         let needle = text.to_lowercase();
         self.books
             .list()
@@ -136,21 +136,21 @@ where
         id: BookId,
         change: impl FnOnce(&mut Book) -> Result<(), LibrisError>,
     ) -> Result<(), LibrisError> {
-        let mut book = self.books.get(id)?.clone();
+        let mut book = self.books.get(id)?;
         change(&mut book)?;
         self.books.update(book)
     }
 
     /// Open loans past their due date with the number of days late,
     /// most overdue first.
-    pub fn overdue_loans(&self, today: NaiveDate) -> Vec<(&Loan, i64)> {
-        let mut overdue: Vec<(&Loan, i64)> = self
+    pub fn overdue_loans(&self, today: NaiveDate) -> Vec<(Loan, i64)> {
+        let mut overdue: Vec<(Loan, i64)> = self
             .loans
             .list()
             .into_iter()
             .filter_map(|loan| loan.days_overdue(today).map(|days| (loan, days)))
             .collect();
-        overdue.sort_by_key(|&(loan, days)| (Reverse(days), loan.id().0));
+        overdue.sort_by_key(|(loan, days)| (Reverse(*days), loan.id().0));
         overdue
     }
 
@@ -211,7 +211,7 @@ where
         let loan_id = self.next_loan_id();
         let loan = Loan::new(loan_id, book_id, member_id, today, due)?;
 
-        let mut book = self.books.get(book_id)?.clone();
+        let mut book = self.books.get(book_id)?;
         book.lend()?;
 
         self.books.update(book)?;
@@ -225,9 +225,9 @@ where
     /// rules first. The repositories are written only after that, so a
     /// rule failure in either step leaves both unchanged.
     pub fn return_book(&mut self, loan_id: LoanId, today: NaiveDate) -> Result<(), LibrisError> {
-        let mut loan = self.loans.get(loan_id)?.clone();
+        let mut loan = self.loans.get(loan_id)?;
         loan.mark_returned(today)?;
-        let mut book = self.books.get(loan.book_id())?.clone();
+        let mut book = self.books.get(loan.book_id())?;
         book.return_book()?;
 
         self.books.update(book)?;
@@ -385,7 +385,7 @@ mod tests {
             .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
         // The book was lost while on loan, so returning it must fail.
-        let mut lost = s.books.get(BookId(1)).unwrap().clone();
+        let mut lost = s.books.get(BookId(1)).unwrap();
         lost.mark_lost();
         s.books.update(lost).unwrap();
         assert_eq!(
