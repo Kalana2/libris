@@ -1,7 +1,7 @@
 # Libris
 
 A small library manager written in Rust, with a command-line interface, an
-HTTP JSON API and a web UI. Books, members and loans are stored as JSON files.
+HTTP JSON API, a web UI and an MCP server for AI agents. Books, members and loans are stored as JSON files.
 
 It is also a learning project: a layered codebase that applies SOLID
 principles, design patterns and Rust best practices.
@@ -31,6 +31,7 @@ cargo run -- return --loan 1
 | `lend`, `return` | Lend a book to a member and take it back (`--date YYYY-MM-DD` overrides today) |
 | `overdue` | List open loans past their due date, most overdue first |
 | `serve` | Start the HTTP API and the web UI (see below) |
+| `mcp` | Serve the library to an AI agent over MCP (see below) |
 
 Run `cargo run -- --help` for the options of each command.
 
@@ -132,12 +133,51 @@ CORS allows a front-end dev server on `http://localhost:5173` (and
 `127.0.0.1:5173`) to call the API. Other web pages are blocked by the
 browser.
 
+## MCP server (for AI agents)
+
+`libris mcp` makes the library available to AI agents through the
+[Model Context Protocol](https://modelcontextprotocol.io). The agent app starts
+it as a child process and talks to it over stdin/stdout (the stdio transport),
+so nothing listens on the network.
+
+Add it to Claude Code (any MCP client works the same way):
+
+```bash
+cargo build
+claude mcp add libris -- "$PWD/target/debug/libris" --data-dir "$PWD/data" mcp
+claude mcp list            # libris: ... ✔ Connected
+```
+
+Then ask in plain language, for example *"What's overdue, and who should I
+chase first?"* or *"Lend Dune to Alice."*
+
+| Tool | What it does | Hints |
+|---|---|---|
+| `library_summary` | Counts: books by state, members, overdue loans | read-only |
+| `search_books` | Find books by text and/or state; each comes with its borrower and due date | read-only |
+| `get_book` | One book with its full loan history | read-only |
+| `list_loans` | Open, overdue, returned or all loans, with titles, names and days late (`as_of` for another date) | read-only |
+| `list_members` | Members with their open and overdue loans | read-only |
+| `add_book`, `add_member` | Add one (the next free ID if none is given) | write |
+| `lend_book`, `return_loan` | Lend for 14 days; return | write |
+| `mark_book_damaged`, `repair_book` | Change a book's condition | write |
+| `mark_book_lost`, `remove_book` | Cannot be undone | write, **destructive** |
+
+Every tool calls the same `LibraryService` as the CLI and the web UI, so the
+same rules apply and a refusal comes back with the same message (for example
+*"book 1 is still on loan"*), which the model reads and can act on. The hints
+let agent apps decide what needs your confirmation; destructive tools also ask
+the model to confirm with you first.
+
+Like `serve`, don't run `mcp` against a data directory that another Libris
+process is writing to at the same time.
+
 ## Architecture
 
 ```
 Web UI (web/) --HTTP--> HTTP API (src/web) --.
-                                              +-> Service -> Repository (traits) -> Domain
-                        CLI (src/cli) -------'                    ^
+                        CLI (src/cli) -------+-> Service -> Repository (traits) -> Domain
+AI agent ----stdio----> MCP (src/mcp) -------'                    ^
                                                     InMemory / Json implementations
 ```
 
@@ -148,11 +188,12 @@ Web UI (web/) --HTTP--> HTTP API (src/web) --.
 | `service/` | `LibraryService`: use cases that involve several entities, such as lending a book |
 | `cli/` | Argument parsing with `clap` and output formatting, with no business rules |
 | `src/web/` | HTTP API with `axum`: routes, JSON request and response shapes, error-to-status mapping, serving the built UI, with no business rules |
+| `src/mcp/` | MCP server with `rmcp`: tools with JSON schemas from `schemars`, results shaped for a language model, effect hints, with no business rules |
 | `web/` (front end) | React + TypeScript UI built with Vite and Tailwind; talks only to the HTTP API |
 
-`src/cli/` and `src/web/` live in the binary. The library crate (`src/lib.rs`) does
-not depend on either, or on `clap`, `axum` or `tokio`, so it can be reused,
-for example by an MCP server.
+`src/cli/`, `src/web/` and `src/mcp/` live in the binary. The library crate
+(`src/lib.rs`) does not depend on any of them, or on `clap`, `axum`, `tokio` or
+`rmcp`, so it can be reused by yet another front door.
 
 ## Development
 
