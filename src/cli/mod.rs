@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "libris", version, about)]
 pub struct Cli {
-    /// Directory that holds books.json, members.json and loans.json
+    /// Directory that holds the library database (libris.db)
     #[arg(long, global = true, default_value = "data")]
     pub data_dir: PathBuf,
 
@@ -17,7 +17,8 @@ pub struct Cli {
     pub command: TopCommand,
 }
 
-/// The top level: run the HTTP server, or run one library command.
+/// The top level: run a server, move data in or out, or run one library
+/// command.
 #[derive(Debug, Subcommand)]
 pub enum TopCommand {
     /// Start the HTTP JSON API
@@ -31,6 +32,20 @@ pub enum TopCommand {
     },
     /// Serve the library to AI agents over MCP (stdio)
     Mcp,
+    /// Copy a library saved as JSON files (books.json, members.json,
+    /// loans.json) into the database. The database must be empty.
+    Import {
+        /// Directory that holds the JSON files
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Copy the library out to JSON files, for a backup or to read by hand.
+    /// The target directory must not hold a library already.
+    Export {
+        /// Directory to write the JSON files to (created if needed)
+        #[arg(long)]
+        to: PathBuf,
+    },
     #[command(flatten)]
     Library(Command),
 }
@@ -122,13 +137,25 @@ pub enum Command {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use std::path::Path;
 
-    /// The library command inside a parsed `Cli`; panics for `serve`.
+    /// The library command inside a parsed `Cli`; panics for the others.
     fn library(cli: Cli) -> Command {
         match cli.command {
             TopCommand::Library(command) => command,
-            TopCommand::Serve { .. } | TopCommand::Mcp => panic!("expected a library command"),
+            TopCommand::Serve { .. }
+            | TopCommand::Mcp
+            | TopCommand::Import { .. }
+            | TopCommand::Export { .. } => panic!("expected a library command"),
         }
+    }
+
+    #[test]
+    fn parses_import_and_export() {
+        let cli = Cli::try_parse_from(["libris", "import", "--from", "old"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::Import { from } if from == Path::new("old")));
+        let cli = Cli::try_parse_from(["libris", "export", "--to", "backup"]).unwrap();
+        assert!(matches!(cli.command, TopCommand::Export { to } if to == Path::new("backup")));
     }
 
     #[test]

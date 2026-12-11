@@ -3,13 +3,10 @@ use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
-use libris::repository::in_memory::{
-    InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
-};
+use libris::repository::in_memory::InMemoryStore;
 use libris::service::library::LibraryService;
 
-type Service =
-    LibraryService<InMemoryBookRepository, InMemoryMemberRepository, InMemoryLoanRepository>;
+type Service = LibraryService<InMemoryStore>;
 
 fn date(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -17,11 +14,7 @@ fn date(y: i32, m: u32, d: u32) -> NaiveDate {
 
 /// A service with book 1 ("Dune") and member 1 ("Alice") already added.
 fn library() -> Service {
-    let mut s = LibraryService::new(
-        InMemoryBookRepository::new(),
-        InMemoryMemberRepository::new(),
-        InMemoryLoanRepository::new(),
-    );
+    let mut s = LibraryService::new(InMemoryStore::new());
     let book = Book::builder()
         .id(BookId(1))
         .title("Dune")
@@ -44,7 +37,7 @@ fn lend_return_and_lend_again() {
         .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
         .unwrap();
     assert_eq!(loan_id, LoanId(1));
-    assert_eq!(s.loans()[0].due_date(), date(2026, 1, 15));
+    assert_eq!(s.loans().unwrap()[0].due_date(), date(2026, 1, 15));
 
     // A second lend of the same book fails while it is out.
     assert_eq!(
@@ -53,7 +46,7 @@ fn lend_return_and_lend_again() {
     );
 
     s.return_book(loan_id, date(2026, 1, 10)).unwrap();
-    assert!(s.loans()[0].is_returned());
+    assert!(s.loans().unwrap()[0].is_returned());
 
     // Available again.
     assert!(
@@ -70,11 +63,11 @@ fn overdue_loan_is_reported_until_returned() {
         .unwrap();
 
     let late = date(2026, 2, 1);
-    assert!(s.loans()[0].is_overdue(late));
-    assert_eq!(s.loans()[0].days_overdue(late), Some(17));
+    assert!(s.loans().unwrap()[0].is_overdue(late));
+    assert_eq!(s.loans().unwrap()[0].days_overdue(late), Some(17));
 
     s.return_book(loan_id, late).unwrap();
-    assert!(!s.loans()[0].is_overdue(late));
+    assert!(!s.loans().unwrap()[0].is_overdue(late));
 }
 
 #[test]

@@ -13,28 +13,24 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
-use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
-use libris::repository::{BookRepository, LoanRepository, MemberRepository};
+use libris::repository::Store;
 use libris::service::library::LibraryService;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 /// The one service every request shares. `Arc` lets many requests own it
 /// at once; `Mutex` lets only one of them use it at a time.
-pub type AppState<B, M, L> = Arc<Mutex<LibraryService<B, M, L>>>;
+pub type AppState<S> = Arc<Mutex<LibraryService<S>>>;
 
-/// Opens the JSON data in `data_dir` and serves it on `127.0.0.1:port`
-/// until the process stops. If `web_dir` holds a built front end
+/// Serves the library on `127.0.0.1:port` until the process stops. If `web_dir` holds a built front end
 /// (`index.html`), the same server also serves the web UI at `/`.
 ///
 /// `main` is synchronous, so this builds the tokio runtime itself and
 /// blocks on the async server.
-pub fn serve(data_dir: &Path, web_dir: &Path, port: u16) -> Result<(), Box<dyn Error>> {
-    let service = LibraryService::new(
-        JsonBookRepository::open(data_dir.join("books.json"))?,
-        JsonMemberRepository::open(data_dir.join("members.json"))?,
-        JsonLoanRepository::open(data_dir.join("loans.json"))?,
-    );
+pub fn serve<S>(service: LibraryService<S>, web_dir: &Path, port: u16) -> Result<(), Box<dyn Error>>
+where
+    S: Store + Send + 'static,
+{
     let has_ui = web_dir.join("index.html").is_file();
     let app = router(service, has_ui.then_some(web_dir));
 
@@ -56,47 +52,42 @@ pub fn serve(data_dir: &Path, web_dir: &Path, port: u16) -> Result<(), Box<dyn E
     })
 }
 
-/// The whole app, over any repositories. `serve` passes the JSON ones;
-/// tests pass the in-memory ones.
+/// The whole app, over any store. `main` passes the SQLite one; tests pass
+/// the in-memory one.
 ///
 /// The API lives under `/api` and answers unknown API URLs with its JSON
 /// 404. With a `web_dir`, every other path serves the built front end; a
 /// path that is not a file (such as `/books`) gets `index.html`, so the
 /// browser-side router can show that page, even after a reload.
-fn router<B, M, L>(service: LibraryService<B, M, L>, web_dir: Option<&Path>) -> Router
+fn router<S>(service: LibraryService<S>, web_dir: Option<&Path>) -> Router
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
-    let state: AppState<B, M, L> = Arc::new(Mutex::new(service));
+    let state: AppState<S> = Arc::new(Mutex::new(service));
     let api = Router::new()
         .route("/health", get(handlers::health))
         .route(
             "/books",
-            get(handlers::list_books::<B, M, L>).post(handlers::add_book::<B, M, L>),
+            get(handlers::list_books::<S>).post(handlers::add_book::<S>),
         )
         .route(
             "/books/{id}",
-            get(handlers::get_book::<B, M, L>).delete(handlers::remove_book::<B, M, L>),
+            get(handlers::get_book::<S>).delete(handlers::remove_book::<S>),
         )
-        .route("/books/{id}/lost", post(handlers::mark_lost::<B, M, L>))
-        .route(
-            "/books/{id}/damaged",
-            post(handlers::mark_damaged::<B, M, L>),
-        )
-        .route("/books/{id}/repair", post(handlers::repair::<B, M, L>))
+        .route("/books/{id}/lost", post(handlers::mark_lost::<S>))
+        .route("/books/{id}/damaged", post(handlers::mark_damaged::<S>))
+        .route("/books/{id}/repair", post(handlers::repair::<S>))
         .route(
             "/members",
-            get(handlers::list_members::<B, M, L>).post(handlers::add_member::<B, M, L>),
+            get(handlers::list_members::<S>).post(handlers::add_member::<S>),
         )
         .route(
             "/loans",
-            get(handlers::list_loans::<B, M, L>).post(handlers::lend_book::<B, M, L>),
+            get(handlers::list_loans::<S>).post(handlers::lend_book::<S>),
         )
-        .route("/loans/overdue", get(handlers::overdue_loans::<B, M, L>))
-        .route("/loans/{id}", get(handlers::get_loan::<B, M, L>))
-        .route("/loans/{id}/return", post(handlers::return_book::<B, M, L>))
+        .route("/loans/overdue", get(handlers::overdue_loans::<S>))
+        .route("/loans/{id}", get(handlers::get_loan::<S>))
+        .route("/loans/{id}/return", post(handlers::return_book::<S>))
         .fallback(handlers::route_not_found)
         .with_state(state);
 
@@ -130,9 +121,7 @@ mod tests {
     use http_body_util::BodyExt;
     use libris::domain::book::{Book, BookId};
     use libris::domain::member::{Member, MemberId};
-    use libris::repository::in_memory::{
-        InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
-    };
+    use libris::repository::in_memory::InMemoryStore;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -153,11 +142,7 @@ mod tests {
 
     /// Two books and one member; Dune is lent on 2026-01-01 (due 01-15).
     fn app() -> Router {
-        let mut s = LibraryService::new(
-            InMemoryBookRepository::new(),
-            InMemoryMemberRepository::new(),
-            InMemoryLoanRepository::new(),
-        );
+        let mut s = LibraryService::new(InMemoryStore::new());
         s.add_book(book(1, "Dune", "Frank Herbert")).unwrap();
         s.add_book(book(2, "Emma", "Jane Austen")).unwrap();
         s.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
@@ -562,11 +547,7 @@ mod tests {
     }
 
     fn ui_app(dir: &Path) -> Router {
-        let service = LibraryService::new(
-            InMemoryBookRepository::new(),
-            InMemoryMemberRepository::new(),
-            InMemoryLoanRepository::new(),
-        );
+        let service = LibraryService::new(InMemoryStore::new());
         router(service, Some(dir))
     }
 

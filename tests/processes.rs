@@ -1,0 +1,174 @@
+//! Several `libris` processes on one data directory, like the CLI running
+//! while `libris serve` or `libris mcp` is open. These run the real binary.
+
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+
+use libris::domain::book::BookId;
+use libris::repository::json::JsonStore;
+use libris::repository::sqlite::SqliteStore;
+use libris::repository::{BookRepository, LoanRepository};
+use tempfile::TempDir;
+
+/// Starts `libris --data-dir <dir> <args>` without waiting for it.
+fn start(dir: &Path, args: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_libris"))
+        .arg("--data-dir")
+        .arg(dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Runs `libris --data-dir <dir> <args>` and waits for it.
+fn run(dir: &Path, args: &[&str]) -> Output {
+    start(dir, args).wait_with_output().unwrap()
+}
+
+fn succeeded(output: &Output) -> bool {
+    if !output.status.success() {
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    output.status.success()
+}
+
+/// Starts `libris add-book` for a copy of "Dune" with this ID.
+fn add_book(dir: &Path, id: &str) -> Child {
+    let book = [
+        "add-book",
+        "--id",
+        id,
+        "--title",
+        "Dune",
+        "--author",
+        "Frank Herbert",
+        "--year",
+        "1965",
+        "--pages",
+        "412",
+    ];
+    start(dir, &book)
+}
+
+fn database(dir: &TempDir) -> SqliteStore {
+    SqliteStore::open(dir.path().join("libris.db")).unwrap()
+}
+
+#[test]
+fn processes_writing_at_once_lose_nothing() {
+    let dir = TempDir::new().unwrap();
+    // With the old JSON files, each process rewrote the whole file from its
+    // own copy, so most of these books would be lost.
+    let children: Vec<Child> = (1..=8)
+        .map(|id| add_book(dir.path(), &id.to_string()))
+        .collect();
+    for child in children {
+        assert!(succeeded(&child.wait_with_output().unwrap()));
+    }
+
+    let ids: Vec<u32> = database(&dir)
+        .list_books()
+        .unwrap()
+        .iter()
+        .map(|b| b.id().0)
+        .collect();
+    assert_eq!(ids, (1..=8).collect::<Vec<_>>());
+}
+
+#[test]
+fn only_one_of_two_racing_lends_wins() {
+    let dir = TempDir::new().unwrap();
+    assert!(succeeded(
+        &add_book(dir.path(), "1").wait_with_output().unwrap()
+    ));
+    for (id, name) in [("1", "Alice"), ("2", "Bob")] {
+        let email = format!("{name}@example.com");
+        let member = ["add-member", "--id", id, "--name", name, "--email", &email];
+        assert!(succeeded(&run(dir.path(), &member)));
+    }
+
+    let alice = start(dir.path(), &["lend", "--book", "1", "--member", "1"]);
+    let bob = start(dir.path(), &["lend", "--book", "1", "--member", "2"]);
+    let wins = [alice, bob]
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap().status.success())
+        .filter(|won| *won)
+        .count();
+
+    assert_eq!(wins, 1);
+    assert_eq!(database(&dir).list_loans().unwrap().len(), 1);
+}
+
+#[test]
+fn an_open_store_sees_writes_from_another_process() {
+    let dir = TempDir::new().unwrap();
+    // Like `libris serve`: one long-lived connection...
+    let open = database(&dir);
+    assert!(open.list_books().unwrap().is_empty());
+
+    // ...while the CLI adds a book in another process.
+    assert!(succeeded(
+        &add_book(dir.path(), "1").wait_with_output().unwrap()
+    ));
+
+    assert!(open.get_book(BookId(1)).is_ok());
+}
+
+#[test]
+fn import_then_export_gives_back_the_same_files() {
+    let old = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+
+    // A library in the pre-1.4 JSON files, made with the old CLI flow.
+    {
+        let mut json = JsonStore::open(old.path()).unwrap();
+        use libris::domain::book::Book;
+        use libris::domain::member::{Member, MemberId};
+        use libris::repository::MemberRepository;
+        use libris::service::library::LibraryService;
+        let book = Book::builder()
+            .id(BookId(1))
+            .title("Dune")
+            .author("Frank Herbert")
+            .year(1965)
+            .pages(412)
+            .build()
+            .unwrap();
+        json.add_book(book).unwrap();
+        json.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
+            .unwrap();
+        let mut service = LibraryService::new(json);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        service.lend_book(BookId(1), MemberId(1), today).unwrap();
+    }
+
+    let from = old.path().to_str().unwrap();
+    let imported = run(data.path(), &["import", "--from", from]);
+    assert!(succeeded(&imported));
+    assert!(String::from_utf8_lossy(&imported.stdout).contains("1 books, 1 members and 1 loans"));
+
+    // Importing twice would merge two libraries: refused, nothing changes.
+    let again = run(data.path(), &["import", "--from", from]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("empty"));
+
+    let to = backup.path().to_str().unwrap();
+    assert!(succeeded(&run(data.path(), &["export", "--to", to])));
+    for file in ["books.json", "members.json", "loans.json"] {
+        let before = std::fs::read_to_string(old.path().join(file)).unwrap();
+        let after = std::fs::read_to_string(backup.path().join(file)).unwrap();
+        assert_eq!(before, after, "{file} changed on the way through");
+    }
+}
+
+#[test]
+fn old_json_data_gets_a_hint_to_import() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("books.json"), "[]").unwrap();
+    let output = run(dir.path(), &["list-books"]);
+    assert!(succeeded(&output));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("import --from"));
+}

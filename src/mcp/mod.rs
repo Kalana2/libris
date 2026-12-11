@@ -19,8 +19,7 @@ use chrono::NaiveDate;
 use libris::domain::book::{Book, BookId, BookStatus};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
-use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
-use libris::repository::{BookRepository, LoanRepository, MemberRepository};
+use libris::repository::Store;
 use libris::service::library::LibraryService;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -52,13 +51,11 @@ const MAX_LIMIT: usize = 100;
 /// The MCP server. It is cloned for every connection by the SDK, so the
 /// library itself sits behind `Arc<Mutex<..>>`, as in the web server.
 #[derive(Clone)]
-pub struct LibrisServer<B, M, L>
+pub struct LibrisServer<S>
 where
-    B: BookRepository,
-    M: MemberRepository,
-    L: LoanRepository,
+    S: Store,
 {
-    service: Arc<Mutex<LibraryService<B, M, L>>>,
+    service: Arc<Mutex<LibraryService<S>>>,
     /// Read by the code `#[tool_handler]` generates, not by our own code.
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
@@ -182,13 +179,11 @@ fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
 
-impl<B, M, L> LibrisServer<B, M, L>
+impl<S> LibrisServer<S>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
-    pub fn new(service: LibraryService<B, M, L>) -> Self {
+    pub fn new(service: LibraryService<S>) -> Self {
         Self {
             service: Arc::new(Mutex::new(service)),
             tool_router: Self::tool_router(),
@@ -197,7 +192,7 @@ where
 
     /// Locks the library. As in the web server, a poisoned lock is recovered:
     /// Libris code does not panic, and every write replaces a whole value.
-    fn lock(&self) -> MutexGuard<'_, LibraryService<B, M, L>> {
+    fn lock(&self) -> MutexGuard<'_, LibraryService<S>> {
         self.service.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -206,42 +201,46 @@ where
     fn change_book(
         &self,
         book_id: u32,
-        change: impl FnOnce(&mut LibraryService<B, M, L>, BookId) -> Result<(), libris::LibrisError>,
+        change: impl FnOnce(&mut LibraryService<S>, BookId) -> Result<(), libris::LibrisError>,
     ) -> Result<Json<BookView>, String> {
         let mut service = self.lock();
         let id = BookId(book_id);
         change(&mut service, id).map_err(|e| e.to_string())?;
         let book = service.get_book(id).map_err(|e| e.to_string())?;
-        Ok(Json(book_view(&service, book)))
+        Ok(Json(book_view(&service, &book)?))
     }
 }
 
 /// Every loan as a `LoanView` (with book title, member name and lateness as
 /// of `as_of`), so tools never make the agent join lists itself.
-fn loan_views<B, M, L>(service: &LibraryService<B, M, L>, as_of: NaiveDate) -> Vec<LoanView>
+///
+/// A storage failure comes back as a tool error (`Err(String)`), like any
+/// other refusal, so the agent sees why instead of an empty list.
+fn loan_views<S>(service: &LibraryService<S>, as_of: NaiveDate) -> Result<Vec<LoanView>, String>
 where
-    B: BookRepository,
-    M: MemberRepository,
-    L: LoanRepository,
+    S: Store,
 {
     // "Overdue" is the service's rule: ask it, don't recompute it here.
     let late: HashMap<u32, i64> = service
         .overdue_loans(as_of)
+        .map_err(|e| e.to_string())?
         .into_iter()
         .map(|(loan, days)| (loan.id().0, days))
         .collect();
     let titles: HashMap<u32, String> = service
         .list_books()
+        .map_err(|e| e.to_string())?
         .into_iter()
         .map(|b| (b.id().0, b.title().to_string()))
         .collect();
     let names: HashMap<u32, String> = service
         .list_members()
+        .map_err(|e| e.to_string())?
         .into_iter()
         .map(|m| (m.id().0, m.name().to_string()))
         .collect();
-    service
-        .loans()
+    let loans = service.loans().map_err(|e| e.to_string())?;
+    Ok(loans
         .into_iter()
         .map(|loan| {
             let title = titles
@@ -252,30 +251,26 @@ where
                 .get(&loan.member_id().0)
                 .cloned()
                 .unwrap_or_else(|| format!("(member #{})", loan.member_id().0));
-            LoanView::new(loan, title, name, late.get(&loan.id().0).copied())
+            LoanView::new(&loan, title, name, late.get(&loan.id().0).copied())
         })
-        .collect()
+        .collect())
 }
 
 /// One book as the model sees it, with its current borrower if any.
-fn book_view<B, M, L>(service: &LibraryService<B, M, L>, book: &Book) -> BookView
+fn book_view<S>(service: &LibraryService<S>, book: &Book) -> Result<BookView, String>
 where
-    B: BookRepository,
-    M: MemberRepository,
-    L: LoanRepository,
+    S: Store,
 {
-    let borrower = borrowers(&loan_views(service, today())).remove(&book.id().0);
-    BookView::new(book, borrower)
+    let borrower = borrowers(&loan_views(service, today())?).remove(&book.id().0);
+    Ok(BookView::new(book, borrower))
 }
 
 /// One loan as the model sees it.
-fn loan_view<B, M, L>(service: &LibraryService<B, M, L>, id: LoanId) -> Result<LoanView, String>
+fn loan_view<S>(service: &LibraryService<S>, id: LoanId) -> Result<LoanView, String>
 where
-    B: BookRepository,
-    M: MemberRepository,
-    L: LoanRepository,
+    S: Store,
 {
-    loan_views(service, today())
+    loan_views(service, today())?
         .into_iter()
         .find(|l| l.loan_id == id.0)
         .ok_or_else(|| format!("loan {} not found", id.0))
@@ -299,11 +294,9 @@ fn borrowers(loans: &[LoanView]) -> HashMap<u32, Borrower> {
 }
 
 #[tool_router]
-impl<B, M, L> LibrisServer<B, M, L>
+impl<S> LibrisServer<S>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     #[tool(
         description = "Get an overview of the library: how many books there are in each state \
@@ -316,7 +309,7 @@ where
     )]
     async fn library_summary(&self) -> Result<Json<LibrarySummary>, String> {
         let service = self.lock();
-        let books = service.list_books();
+        let books = service.list_books().map_err(|e| e.to_string())?;
         let count = |status: BookStatus| books.iter().filter(|b| b.status() == status).count();
         // The clock is read here, at the edge, as in the CLI and web handlers.
         let today = today();
@@ -326,8 +319,11 @@ where
             on_loan: count(BookStatus::Borrowed),
             damaged: count(BookStatus::Damaged),
             lost: count(BookStatus::Lost),
-            members: service.list_members().len(),
-            overdue_loans: service.overdue_loans(today).len(),
+            members: service.list_members().map_err(|e| e.to_string())?.len(),
+            overdue_loans: service
+                .overdue_loans(today)
+                .map_err(|e| e.to_string())?
+                .len(),
         }))
     }
 
@@ -351,12 +347,13 @@ lists all books (up to the limit).",
         let found = match text {
             Some(text) => service.find_books(text),
             None => service.list_books(),
-        };
+        }
+        .map_err(|e| e.to_string())?;
         let matching: Vec<_> = found
             .into_iter()
             .filter(|b| args.status.is_none_or(|s| Status::from(b.status()) == s))
             .collect();
-        let mut on_loan = borrowers(&loan_views(&service, today()));
+        let mut on_loan = borrowers(&loan_views(&service, today())?);
         let books = matching
             .iter()
             .take(clamp_limit(args.limit))
@@ -381,14 +378,14 @@ lists all books (up to the limit).",
         let book = service
             .get_book(BookId(args.book_id))
             .map_err(|e| e.to_string())?;
-        let mut loans: Vec<LoanView> = loan_views(&service, today())
+        let mut loans: Vec<LoanView> = loan_views(&service, today())?
             .into_iter()
             .filter(|l| l.book_id == args.book_id)
             .collect();
         loans.sort_by_key(|l| std::cmp::Reverse(l.loan_date));
         let borrower = borrowers(&loans).remove(&args.book_id);
         Ok(Json(BookDetails {
-            book: BookView::new(book, borrower),
+            book: BookView::new(&book, borrower),
             loans,
         }))
     }
@@ -405,7 +402,7 @@ late first. `as_of` judges lateness on another date (YYYY-MM-DD).",
     ) -> Result<Json<LoanList>, String> {
         let service = self.lock();
         let as_of = args.as_of.unwrap_or_else(today);
-        let mut loans: Vec<LoanView> = loan_views(&service, as_of)
+        let mut loans: Vec<LoanView> = loan_views(&service, as_of)?
             .into_iter()
             .filter(|l| match args.which {
                 LoanFilter::Open => l.status != LoanStatus::Returned,
@@ -445,9 +442,10 @@ right now, and how many of those are overdue.",
     )]
     async fn list_members(&self) -> Result<Json<MemberList>, String> {
         let service = self.lock();
-        let loans = loan_views(&service, today());
+        let loans = loan_views(&service, today())?;
         let members = service
             .list_members()
+            .map_err(|e| e.to_string())?
             .into_iter()
             .map(|m| {
                 let theirs = loans.iter().filter(|l| l.member_id == m.id().0);
@@ -456,7 +454,7 @@ right now, and how many of those are overdue.",
                     .filter(|l| l.status != LoanStatus::Returned)
                     .count();
                 let overdue = theirs.filter(|l| l.status == LoanStatus::Overdue).count();
-                MemberView::new(m, open, overdue)
+                MemberView::new(&m, open, overdue)
             })
             .collect();
         Ok(Json(MemberList { members }))
@@ -483,9 +481,13 @@ right now, and how many of those are overdue.",
         Parameters(args): Parameters<AddBook>,
     ) -> Result<Json<BookView>, String> {
         let mut service = self.lock();
-        let id = args
-            .id
-            .unwrap_or_else(|| next_id(service.list_books().iter().map(|b| b.id().0)));
+        let id = match args.id {
+            Some(id) => id,
+            None => {
+                let books = service.list_books().map_err(|e| e.to_string())?;
+                next_id(books.iter().map(|b| b.id().0))
+            }
+        };
         // The builder checks the book (title, author, pages), as for the CLI and web.
         let book = Book::builder()
             .id(BookId(id))
@@ -497,7 +499,7 @@ right now, and how many of those are overdue.",
             .map_err(|e| e.to_string())?;
         service.add_book(book).map_err(|e| e.to_string())?;
         let book = service.get_book(BookId(id)).map_err(|e| e.to_string())?;
-        Ok(Json(book_view(&service, book)))
+        Ok(Json(book_view(&service, &book)?))
     }
 
     #[tool(
@@ -515,16 +517,21 @@ right now, and how many of those are overdue.",
         Parameters(args): Parameters<AddMember>,
     ) -> Result<Json<MemberView>, String> {
         let mut service = self.lock();
-        let id = args
-            .id
-            .unwrap_or_else(|| next_id(service.list_members().iter().map(|m| m.id().0)));
+        let id = match args.id {
+            Some(id) => id,
+            None => {
+                let members = service.list_members().map_err(|e| e.to_string())?;
+                next_id(members.iter().map(|m| m.id().0))
+            }
+        };
         let member = Member::new(MemberId(id), args.name, args.email).map_err(|e| e.to_string())?;
         service.add_member(member).map_err(|e| e.to_string())?;
         let view = service
             .list_members()
+            .map_err(|e| e.to_string())?
             .into_iter()
             .find(|m| m.id().0 == id)
-            .map(|m| MemberView::new(m, 0, 0))
+            .map(|m| MemberView::new(&m, 0, 0))
             .ok_or_else(|| format!("member {id} not found"))?;
         Ok(Json(view))
     }
@@ -657,11 +664,9 @@ with the user first. A book on loan cannot be removed.",
 }
 
 #[tool_handler]
-impl<B, M, L> ServerHandler for LibrisServer<B, M, L>
+impl<S> ServerHandler for LibrisServer<S>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     fn get_info(&self) -> ServerConfig {
         // `from_build_env` would name the SDK itself ("rmcp"), so set ours.
@@ -674,19 +679,17 @@ where
     }
 }
 
-/// Opens the JSON data in `data_dir` and serves it over stdin/stdout until
-/// the agent app closes the connection.
-pub fn serve(data_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let service = LibraryService::new(
-        JsonBookRepository::open(data_dir.join("books.json"))?,
-        JsonMemberRepository::open(data_dir.join("members.json"))?,
-        JsonLoanRepository::open(data_dir.join("loans.json"))?,
-    );
+/// Serves the library over stdin/stdout until the agent app closes the
+/// connection. `source` (where the data lives) is only for the log line.
+pub fn serve<S>(service: LibraryService<S>, source: &Path) -> Result<(), Box<dyn Error>>
+where
+    S: Store + Send + 'static,
+{
     let server = LibrisServer::new(service);
 
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        eprintln!("libris mcp: serving {} over stdio", data_dir.display());
+        eprintln!("libris mcp: serving {} over stdio", source.display());
         let running = server.serve(rmcp::transport::stdio()).await?;
         running.waiting().await?;
         Ok(())
@@ -699,14 +702,11 @@ mod tests {
     use chrono::NaiveDate;
     use libris::domain::book::{Book, BookId};
     use libris::domain::member::{Member, MemberId};
-    use libris::repository::in_memory::{
-        InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
-    };
+    use libris::repository::in_memory::InMemoryStore;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    type TestServer =
-        LibrisServer<InMemoryBookRepository, InMemoryMemberRepository, InMemoryLoanRepository>;
+    type TestServer = LibrisServer<InMemoryStore>;
 
     fn book(id: u32, title: &str) -> Book {
         Book::builder()
@@ -722,11 +722,7 @@ mod tests {
     /// Three books (Dune lent long ago, so overdue; Emma lent and returned;
     /// Sapiens damaged) and one member.
     fn server() -> TestServer {
-        let mut s = LibraryService::new(
-            InMemoryBookRepository::new(),
-            InMemoryMemberRepository::new(),
-            InMemoryLoanRepository::new(),
-        );
+        let mut s = LibraryService::new(InMemoryStore::new());
         for (id, title) in [(1, "Dune"), (2, "Emma"), (3, "Sapiens")] {
             s.add_book(book(id, title)).unwrap();
         }

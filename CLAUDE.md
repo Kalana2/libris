@@ -10,7 +10,7 @@ Technical guide for working on **Libris** with Claude Code. Read this before mak
 
 - **Owner:** Kala (GitHub: `Kalana2`)
 - **Background:** comfortable with Python and C/C++, new to Rust
-- **Version target:** v1 (released as `v1.0.0`) is a CLI app with JSON file persistence. v1.1 adds an HTTP JSON API (`libris serve`). v1.2 adds a web UI (React + TypeScript in `web/`), served by `libris serve`. v1.3 adds an MCP server (`libris mcp`, stdio) so AI agents can use the library; HTTP for MCP comes later, together with authentication.
+- **Version target:** v1 (released as `v1.0.0`) is a CLI app with JSON file persistence. v1.1 adds an HTTP JSON API (`libris serve`). v1.2 adds a web UI (React + TypeScript in `web/`), served by `libris serve`. v1.3 adds an MCP server (`libris mcp`, stdio) so AI agents can use the library; v1.4 moves storage to SQLite (transactions, several processes at once). HTTP for MCP comes later, together with authentication.
 - **MCP:** `libris mcp` (Lessons 27–30) is the MCP server from the wider learning plan. Keep the domain and service layers independent of every front door (CLI, web, MCP) so they stay reusable.
 
 ### v1 features
@@ -20,7 +20,7 @@ Technical guide for working on **Libris** with Claude Code. Read this before mak
 - Lend a book to a member and return it
 - Mark books as lost or damaged and repair them
 - List overdue loans
-- Save to and load from a JSON file
+- Save to and load from a JSON file (an SQLite database since v1.4; JSON stays for import and export)
 
 ---
 
@@ -54,6 +54,7 @@ This is a **learning** repo. Follow these rules:
 | Tailwind CSS | Styling, with the Figma v2 tokens as CSS variables (`web/src/index.css`) |
 | TanStack Query, React Router, cmdk, lucide-react | Server data, pages, ⌘K palette, icons |
 | `rmcp` + `schemars` | MCP server (official Rust SDK) and JSON schemas for tool inputs and outputs |
+| `rusqlite` (`bundled`, `chrono`) | SQLite storage, with SQLite compiled in (no system library needed) |
 | oxlint, Prettier, Vitest + Testing Library | Lint, format, tests for `web/` |
 
 ### Commands
@@ -109,16 +110,16 @@ A `web-check` hook runs `npm --prefix web run check` for changes under `web/`.
 Layered architecture. Dependencies point **inward only**:
 
 ```
-CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Repository (trait)  →  Domain
+CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Store (traits)  →  Domain
                                                ↑
-                                 InMemoryRepo / JsonRepo (implementations)
+                     InMemoryStore / JsonStore / SqliteStore (implementations)
 ```
 
 | Layer | Responsibility | Must NOT |
 |---|---|---|
 | `domain/` | Entities, value types, business rules on a single entity | Do I/O, print, know about storage or the CLI |
 | `error.rs` | One `LibrisError` enum for the whole app | — |
-| `repository/` | Storage behind a trait (`BookRepository`, and so on) | Contain business rules |
+| `repository/` | Storage behind traits (`BookRepository`, and so on, combined with transactions in `Store`) | Contain business rules |
 | `service/` | Use cases that coordinate several entities ("lend book X to member Y") | Print or parse CLI input |
 | `main.rs` / `cli/` | Parse commands, call services, print results | Contain business rules |
 | `src/web/` | HTTP routes, JSON request/response shapes (DTOs), mapping `LibrisError` to status codes, serving the built UI | Contain business rules; be used by `lib.rs` |
@@ -129,9 +130,9 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Repository (trait)  �
 
 - **Single Responsibility:** one job per module and type.
 - **Open/Closed:** add a new storage backend by implementing a trait, not by editing the service.
-- **Liskov Substitution:** any `BookRepository` implementation must behave the same way from the service's point of view.
+- **Liskov Substitution:** any `Store` implementation must behave the same way from the service's point of view, including rollback on a failed transaction.
 - **Interface Segregation:** small, focused traits (one per entity) instead of one huge storage trait.
-- **Dependency Inversion:** the service depends on repository **traits**, injected through generics (`LibraryService<B: BookRepository, M: MemberRepository, ...>`).
+- **Dependency Inversion:** the service depends on the `Store` **trait**, injected through a generic (`LibraryService<S: Store>`).
 
 ### Patterns
 
@@ -143,6 +144,7 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Repository (trait)  �
 | Repository | `repository/` |
 | Builder | `Book::builder()` (planned) |
 | Dependency injection via generics | `LibraryService` |
+| Unit of Work | `Store::transaction`: use cases that write more than once (`lend_book`, `return_book`) |
 | Result-based error handling | Everywhere; no panics in non-test code |
 
 ---
@@ -158,7 +160,7 @@ libris/
 ├── CLAUDE.md
 ├── README.md
 ├── src/
-│   ├── main.rs                # composition root: opens the JSON repos, runs one command
+│   ├── main.rs                # composition root: opens data/libris.db, runs one command; import/export
 │   ├── lib.rs                 # exposes the modules so tests/ and other crates can use them
 │   ├── domain/
 │   │   ├── mod.rs
@@ -167,9 +169,13 @@ libris/
 │   │   ├── loan.rs            # LoanId, Loan
 │   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
 │   ├── repository/
-│   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository
-│   │   ├── in_memory.rs
-│   │   └── json.rs            # JSON repositories and their private record types
+│   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository, Store
+│   │   ├── records.rs         # stored shapes of the entities, shared by JSON and SQLite
+│   │   ├── in_memory.rs       # InMemoryStore
+│   │   ├── json.rs            # JsonStore
+│   │   ├── sqlite.rs          # SqliteStore, the schema and its migrations
+│   │   ├── transfer.rs        # copy_all: a whole library from one store to another
+│   │   └── contract.rs        # tests every Store must pass, run against each store
 │   ├── service/
 │   │   ├── mod.rs
 │   │   └── library.rs         # LibraryService
@@ -187,7 +193,8 @@ libris/
 │       └── extract.rs         # AppJson / AppPath / AppQuery extractors
 ├── tests/
 │   ├── library_flow.rs        # integration test through the public API
-│   └── persistence.rs         # data survives restarts
+│   ├── persistence.rs         # data survives restarts (JSON and SQLite)
+│   └── processes.rs           # several real libris processes on one database
 └── web/                       # the web UI (React + TypeScript, Vite)
     ├── package.json           # scripts: dev, build, check, format
     └── src/
@@ -400,6 +407,10 @@ feat(domain): add BookStatus with lend/return rules
 | 28 | Read-only MCP tools | tools shaped for a model, structured output, tool errors | ✅ Done |
 | 29 | Write tools with effect hints | annotations, destructive vs reversible, closures | ✅ Done |
 | 30 | Connect a real agent | `claude mcp add`, release v1.3.0 | ✅ Done |
+| 31 | Owned values | repositories and service return `Book`, not `&Book` | ✅ Done |
+| 32 | Unit of Work | `Store` trait, transactions, rollback, failure injection | ✅ Done |
+| 33 | `SqliteStore` | `rusqlite`, schema and migrations, contract tests | ✅ Done |
+| 34 | Switch to SQLite | import/export, WAL + `busy_timeout`, multi-process tests, release v1.4.0 | ✅ Done |
 
 Update the **Status** column as lessons are completed.
 
