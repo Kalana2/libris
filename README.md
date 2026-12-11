@@ -176,15 +176,15 @@ process is writing to at the same time.
 
 ```
 Web UI (web/) --HTTP--> HTTP API (src/web) --.
-                        CLI (src/cli) -------+-> Service -> Repository (traits) -> Domain
-AI agent ----stdio----> MCP (src/mcp) -------'                    ^
-                                                    InMemory / Json implementations
+                        CLI (src/cli) -------+-> Service -> Store (traits) -> Domain
+AI agent ----stdio----> MCP (src/mcp) -------'                 ^
+                                                InMemoryStore / JsonStore
 ```
 
 | Layer | Responsibility |
 |---|---|
 | `domain/` | Entities (`Book`, `Member`, `Loan`), the `LibrisError` enum, and the rules that apply to one entity |
-| `repository/` | Storage behind traits, with in-memory and JSON implementations |
+| `repository/` | Storage behind traits, combined in a `Store` with transactions (all-or-nothing writes), with in-memory and JSON implementations |
 | `service/` | `LibraryService`: use cases that involve several entities, such as lending a book |
 | `cli/` | Argument parsing with `clap` and output formatting, with no business rules |
 | `src/web/` | HTTP API with `axum`: routes, JSON request and response shapes, error-to-status mapping, serving the built UI, with no business rules |

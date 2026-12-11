@@ -8,15 +8,11 @@ use std::path::Path;
 use clap::Parser;
 use cli::{Cli, Command, TopCommand, commands};
 use libris::LibrisError;
-use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
+use libris::repository::json::JsonStore;
 use libris::service::library::LibraryService;
 
 fn run_command(data_dir: &Path, command: Command) -> Result<String, LibrisError> {
-    let mut service = LibraryService::new(
-        JsonBookRepository::open(data_dir.join("books.json"))?,
-        JsonMemberRepository::open(data_dir.join("members.json"))?,
-        JsonLoanRepository::open(data_dir.join("loans.json"))?,
-    );
+    let mut service = LibraryService::new(JsonStore::open(data_dir)?);
     let today = chrono::Local::now().date_naive();
     commands::execute(&mut service, command, today)
 }

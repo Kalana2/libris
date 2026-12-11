@@ -3,13 +3,10 @@ use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
-use libris::repository::in_memory::{
-    InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
-};
+use libris::repository::in_memory::InMemoryStore;
 use libris::service::library::LibraryService;
 
-type Service =
-    LibraryService<InMemoryBookRepository, InMemoryMemberRepository, InMemoryLoanRepository>;
+type Service = LibraryService<InMemoryStore>;
 
 fn date(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -17,11 +14,7 @@ fn date(y: i32, m: u32, d: u32) -> NaiveDate {
 
 /// A service with book 1 ("Dune") and member 1 ("Alice") already added.
 fn library() -> Service {
-    let mut s = LibraryService::new(
-        InMemoryBookRepository::new(),
-        InMemoryMemberRepository::new(),
-        InMemoryLoanRepository::new(),
-    );
+    let mut s = LibraryService::new(InMemoryStore::new());
     let book = Book::builder()
         .id(BookId(1))
         .title("Dune")

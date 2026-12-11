@@ -12,50 +12,66 @@ use crate::domain::member::{Member, MemberId};
 /// Reads return owned values (`Book`, `Vec<Book>`), not references into the
 /// storage: a database has no long-lived objects to point into, and the
 /// caller must not depend on how a repository keeps its data.
+///
+/// The method names say which entity they are for (`add_book`, not `add`),
+/// because one store implements all three traits: with plain `add` on each,
+/// `store.add(..)` would be ambiguous.
 pub trait BookRepository {
     /// Stores a new book. Fails if the ID is already used.
-    fn add(&mut self, book: Book) -> Result<(), LibrisError>;
+    fn add_book(&mut self, book: Book) -> Result<(), LibrisError>;
 
-    fn get(&self, id: BookId) -> Result<Book, LibrisError>;
+    fn get_book(&self, id: BookId) -> Result<Book, LibrisError>;
 
     /// Replaces the stored book that has the same ID.
-    fn update(&mut self, book: Book) -> Result<(), LibrisError>;
+    fn update_book(&mut self, book: Book) -> Result<(), LibrisError>;
 
     /// Removes and returns the book.
-    fn remove(&mut self, id: BookId) -> Result<Book, LibrisError>;
+    fn remove_book(&mut self, id: BookId) -> Result<Book, LibrisError>;
 
     /// All books, ordered by ID.
-    fn list(&self) -> Vec<Book>;
+    fn list_books(&self) -> Vec<Book>;
 }
 
 /// Storage for members. Kept separate from `BookRepository` so a user
 /// of one never has to know about the other (Interface Segregation).
 pub trait MemberRepository {
     /// Stores a new member. Fails if the ID is already used.
-    fn add(&mut self, member: Member) -> Result<(), LibrisError>;
+    fn add_member(&mut self, member: Member) -> Result<(), LibrisError>;
 
-    fn get(&self, id: MemberId) -> Result<Member, LibrisError>;
+    fn get_member(&self, id: MemberId) -> Result<Member, LibrisError>;
 
     /// Replaces the stored member that has the same ID.
-    fn update(&mut self, member: Member) -> Result<(), LibrisError>;
+    fn update_member(&mut self, member: Member) -> Result<(), LibrisError>;
 
     /// Removes and returns the member.
-    fn remove(&mut self, id: MemberId) -> Result<Member, LibrisError>;
+    fn remove_member(&mut self, id: MemberId) -> Result<Member, LibrisError>;
 
     /// All members, ordered by ID.
-    fn list(&self) -> Vec<Member>;
+    fn list_members(&self) -> Vec<Member>;
 }
 
 /// Storage for loans. Loans are history, so there is no `remove`.
 pub trait LoanRepository {
     /// Stores a new loan. Fails if the ID is already used.
-    fn add(&mut self, loan: Loan) -> Result<(), LibrisError>;
+    fn add_loan(&mut self, loan: Loan) -> Result<(), LibrisError>;
 
-    fn get(&self, id: LoanId) -> Result<Loan, LibrisError>;
+    fn get_loan(&self, id: LoanId) -> Result<Loan, LibrisError>;
 
     /// Replaces the stored loan that has the same ID.
-    fn update(&mut self, loan: Loan) -> Result<(), LibrisError>;
+    fn update_loan(&mut self, loan: Loan) -> Result<(), LibrisError>;
 
     /// All loans, ordered by ID.
-    fn list(&self) -> Vec<Loan>;
+    fn list_loans(&self) -> Vec<Loan>;
+}
+
+/// All the storage the service needs, plus transactions (the Unit of Work
+/// pattern): several writes that succeed or fail together.
+pub trait Store: BookRepository + MemberRepository + LoanRepository {
+    /// Runs `work` as one unit. If it returns `Ok`, every write it made is
+    /// kept. If it returns `Err`, every write it made is undone and the
+    /// error is returned.
+    fn transaction<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, LibrisError>,
+    ) -> Result<T, LibrisError>;
 }

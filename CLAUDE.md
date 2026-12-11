@@ -109,16 +109,16 @@ A `web-check` hook runs `npm --prefix web run check` for changes under `web/`.
 Layered architecture. Dependencies point **inward only**:
 
 ```
-CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Repository (trait)  →  Domain
+CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Store (traits)  →  Domain
                                                ↑
-                                 InMemoryRepo / JsonRepo (implementations)
+                                 InMemoryStore / JsonStore (implementations)
 ```
 
 | Layer | Responsibility | Must NOT |
 |---|---|---|
 | `domain/` | Entities, value types, business rules on a single entity | Do I/O, print, know about storage or the CLI |
 | `error.rs` | One `LibrisError` enum for the whole app | — |
-| `repository/` | Storage behind a trait (`BookRepository`, and so on) | Contain business rules |
+| `repository/` | Storage behind traits (`BookRepository`, and so on, combined with transactions in `Store`) | Contain business rules |
 | `service/` | Use cases that coordinate several entities ("lend book X to member Y") | Print or parse CLI input |
 | `main.rs` / `cli/` | Parse commands, call services, print results | Contain business rules |
 | `src/web/` | HTTP routes, JSON request/response shapes (DTOs), mapping `LibrisError` to status codes, serving the built UI | Contain business rules; be used by `lib.rs` |
@@ -129,9 +129,9 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Repository (trait)  �
 
 - **Single Responsibility:** one job per module and type.
 - **Open/Closed:** add a new storage backend by implementing a trait, not by editing the service.
-- **Liskov Substitution:** any `BookRepository` implementation must behave the same way from the service's point of view.
+- **Liskov Substitution:** any `Store` implementation must behave the same way from the service's point of view, including rollback on a failed transaction.
 - **Interface Segregation:** small, focused traits (one per entity) instead of one huge storage trait.
-- **Dependency Inversion:** the service depends on repository **traits**, injected through generics (`LibraryService<B: BookRepository, M: MemberRepository, ...>`).
+- **Dependency Inversion:** the service depends on the `Store` **trait**, injected through a generic (`LibraryService<S: Store>`).
 
 ### Patterns
 
@@ -143,6 +143,7 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Repository (trait)  �
 | Repository | `repository/` |
 | Builder | `Book::builder()` (planned) |
 | Dependency injection via generics | `LibraryService` |
+| Unit of Work | `Store::transaction`: use cases that write more than once (`lend_book`, `return_book`) |
 | Result-based error handling | Everywhere; no panics in non-test code |
 
 ---
@@ -167,9 +168,9 @@ libris/
 │   │   ├── loan.rs            # LoanId, Loan
 │   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
 │   ├── repository/
-│   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository
-│   │   ├── in_memory.rs
-│   │   └── json.rs            # JSON repositories and their private record types
+│   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository, Store
+│   │   ├── in_memory.rs       # InMemoryStore
+│   │   └── json.rs            # JsonStore and its private record types
 │   ├── service/
 │   │   ├── mod.rs
 │   │   └── library.rs         # LibraryService
@@ -400,6 +401,10 @@ feat(domain): add BookStatus with lend/return rules
 | 28 | Read-only MCP tools | tools shaped for a model, structured output, tool errors | ✅ Done |
 | 29 | Write tools with effect hints | annotations, destructive vs reversible, closures | ✅ Done |
 | 30 | Connect a real agent | `claude mcp add`, release v1.3.0 | ✅ Done |
+| 31 | Owned values | repositories and service return `Book`, not `&Book` | ✅ Done |
+| 32 | Unit of Work | `Store` trait, transactions, rollback, failure injection | ✅ Done |
+| 33 | `SqliteStore` | `rusqlite`, schema and migrations, contract tests | Planned |
+| 34 | Switch to SQLite | import/export, multi-process access, release v1.4.0 | Planned |
 
 Update the **Status** column as lessons are completed.
 

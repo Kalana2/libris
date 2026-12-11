@@ -3,7 +3,7 @@ use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
-use libris::repository::{BookRepository, LoanRepository, MemberRepository};
+use libris::repository::Store;
 use libris::service::library::LibraryService;
 
 use super::Command;
@@ -13,15 +13,13 @@ use super::Command;
 /// It returns the text instead of printing it, so tests can check it
 /// and `main` decides where it goes. `today` is passed in because the
 /// CLI is the layer that reads the clock; the service never does.
-pub fn execute<B, M, L>(
-    service: &mut LibraryService<B, M, L>,
+pub fn execute<S>(
+    service: &mut LibraryService<S>,
     command: Command,
     today: NaiveDate,
 ) -> Result<String, LibrisError>
 where
-    B: BookRepository,
-    M: MemberRepository,
-    L: LoanRepository,
+    S: Store,
 {
     match command {
         Command::AddBook {
@@ -124,14 +122,9 @@ fn book_lines(books: &[Book], empty: &str) -> String {
 }
 
 /// One book as `[1] Dune by Frank Herbert (1965, 412 pages) [Lost]`.
-fn book_with_status<B, M, L>(
-    service: &LibraryService<B, M, L>,
-    id: u32,
-) -> Result<String, LibrisError>
+fn book_with_status<S>(service: &LibraryService<S>, id: u32) -> Result<String, LibrisError>
 where
-    B: BookRepository,
-    M: MemberRepository,
-    L: LoanRepository,
+    S: Store,
 {
     let book = service.get_book(BookId(id))?;
     Ok(format!("{book} [{}]", book.status()))
@@ -140,19 +133,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libris::repository::in_memory::{
-        InMemoryBookRepository, InMemoryLoanRepository, InMemoryMemberRepository,
-    };
+    use libris::repository::in_memory::InMemoryStore;
 
-    type TestService =
-        LibraryService<InMemoryBookRepository, InMemoryMemberRepository, InMemoryLoanRepository>;
+    type TestService = LibraryService<InMemoryStore>;
 
     fn service() -> TestService {
-        LibraryService::new(
-            InMemoryBookRepository::new(),
-            InMemoryMemberRepository::new(),
-            InMemoryLoanRepository::new(),
-        )
+        LibraryService::new(InMemoryStore::new())
     }
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {

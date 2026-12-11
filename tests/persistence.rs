@@ -3,11 +3,11 @@ use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
-use libris::repository::json::{JsonBookRepository, JsonLoanRepository, JsonMemberRepository};
+use libris::repository::json::JsonStore;
 use libris::service::library::LibraryService;
 use tempfile::TempDir;
 
-type Service = LibraryService<JsonBookRepository, JsonMemberRepository, JsonLoanRepository>;
+type Service = LibraryService<JsonStore>;
 
 fn date(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -15,11 +15,7 @@ fn date(y: i32, m: u32, d: u32) -> NaiveDate {
 
 /// Opens a service on the files in `dir`, like starting the program again.
 fn open(dir: &TempDir) -> Service {
-    LibraryService::new(
-        JsonBookRepository::open(dir.path().join("books.json")).unwrap(),
-        JsonMemberRepository::open(dir.path().join("members.json")).unwrap(),
-        JsonLoanRepository::open(dir.path().join("loans.json")).unwrap(),
-    )
+    LibraryService::new(JsonStore::open(dir.path()).unwrap())
 }
 
 #[test]

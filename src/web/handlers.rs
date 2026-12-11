@@ -10,7 +10,7 @@ use chrono::NaiveDate;
 use libris::domain::book::{Book, BookId};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
-use libris::repository::{BookRepository, LoanRepository, MemberRepository};
+use libris::repository::Store;
 use libris::service::library::LibraryService;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,11 +25,9 @@ use super::extract::{AppJson, AppPath, AppQuery};
 /// A lock is "poisoned" if a thread panicked while holding it. Libris code
 /// does not panic, and every repository write replaces a whole value, so the
 /// data is still consistent and we keep going instead of panicking again.
-fn lock<B, M, L>(state: &AppState<B, M, L>) -> MutexGuard<'_, LibraryService<B, M, L>>
+fn lock<S>(state: &AppState<S>) -> MutexGuard<'_, LibraryService<S>>
 where
-    B: BookRepository,
-    M: MemberRepository,
-    L: LoanRepository,
+    S: Store,
 {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -54,14 +52,12 @@ pub struct BookQuery {
 }
 
 /// `GET /api/books`, or `GET /api/books?q=text` to search title and author.
-pub async fn list_books<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn list_books<S>(
+    State(state): State<AppState<S>>,
     AppQuery(query): AppQuery<BookQuery>,
 ) -> Json<Vec<BookDto>>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let service = lock(&state);
     let search = query.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -73,14 +69,12 @@ where
 }
 
 /// `GET /api/books/{id}`
-pub async fn get_book<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn get_book<S>(
+    State(state): State<AppState<S>>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let service = lock(&state);
     let book = service.get_book(BookId(id))?;
@@ -88,36 +82,30 @@ where
 }
 
 /// `GET /api/members`
-pub async fn list_members<B, M, L>(State(state): State<AppState<B, M, L>>) -> Json<Vec<MemberDto>>
+pub async fn list_members<S>(State(state): State<AppState<S>>) -> Json<Vec<MemberDto>>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let service = lock(&state);
     Json(service.list_members().iter().map(MemberDto::from).collect())
 }
 
 /// `GET /api/loans`
-pub async fn list_loans<B, M, L>(State(state): State<AppState<B, M, L>>) -> Json<Vec<LoanDto>>
+pub async fn list_loans<S>(State(state): State<AppState<S>>) -> Json<Vec<LoanDto>>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let service = lock(&state);
     Json(service.loans().iter().map(LoanDto::from).collect())
 }
 
 /// `GET /api/loans/{id}`
-pub async fn get_loan<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn get_loan<S>(
+    State(state): State<AppState<S>>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<LoanDto>, ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let service = lock(&state);
     let loan = service.get_loan(LoanId(id))?;
@@ -130,14 +118,12 @@ pub struct DateQuery {
 }
 
 /// `GET /api/loans/overdue`, or `?date=YYYY-MM-DD` to check another day.
-pub async fn overdue_loans<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn overdue_loans<S>(
+    State(state): State<AppState<S>>,
     AppQuery(query): AppQuery<DateQuery>,
 ) -> Json<Vec<OverdueDto>>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let service = lock(&state);
     let today = date_or_today(query.date);
@@ -168,14 +154,12 @@ pub struct NewBook {
 }
 
 /// `POST /api/books`: 201 with the new book.
-pub async fn add_book<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn add_book<S>(
+    State(state): State<AppState<S>>,
     AppJson(new): AppJson<NewBook>,
 ) -> Result<(StatusCode, Json<BookDto>), ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     // Validate before taking the lock, so other requests are not kept waiting.
     let book = Book::builder()
@@ -191,14 +175,12 @@ where
 }
 
 /// `DELETE /api/books/{id}`: 204 with no body. A book on loan is refused.
-pub async fn remove_book<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn remove_book<S>(
+    State(state): State<AppState<S>>,
     AppPath(id): AppPath<u32>,
 ) -> Result<StatusCode, ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     lock(&state).remove_book(BookId(id))?;
     Ok(StatusCode::NO_CONTENT)
@@ -214,14 +196,12 @@ pub struct NewMember {
 }
 
 /// `POST /api/members`: 201 with the new member.
-pub async fn add_member<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn add_member<S>(
+    State(state): State<AppState<S>>,
     AppJson(new): AppJson<NewMember>,
 ) -> Result<(StatusCode, Json<MemberDto>), ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let member = Member::new(MemberId(new.id), new.name, new.email)?;
     let dto = MemberDto::from(&member);
@@ -239,14 +219,12 @@ pub struct NewLoan {
 }
 
 /// `POST /api/loans`: lends a book, 201 with the new loan.
-pub async fn lend_book<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn lend_book<S>(
+    State(state): State<AppState<S>>,
     AppJson(new): AppJson<NewLoan>,
 ) -> Result<(StatusCode, Json<LoanDto>), ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let mut service = lock(&state);
     let id = service.lend_book(
@@ -266,15 +244,13 @@ pub struct ReturnLoan {
 }
 
 /// `POST /api/loans/{id}/return`: 200 with the closed loan.
-pub async fn return_book<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn return_book<S>(
+    State(state): State<AppState<S>>,
     AppPath(id): AppPath<u32>,
     AppJson(body): AppJson<ReturnLoan>,
 ) -> Result<Json<LoanDto>, ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let mut service = lock(&state);
     service.return_book(LoanId(id), date_or_today(body.date))?;
@@ -283,14 +259,12 @@ where
 }
 
 /// `POST /api/books/{id}/lost`: 200 with the updated book.
-pub async fn mark_lost<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn mark_lost<S>(
+    State(state): State<AppState<S>>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let mut service = lock(&state);
     service.mark_book_lost(BookId(id))?;
@@ -298,14 +272,12 @@ where
 }
 
 /// `POST /api/books/{id}/damaged`: 200 with the updated book.
-pub async fn mark_damaged<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn mark_damaged<S>(
+    State(state): State<AppState<S>>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let mut service = lock(&state);
     service.mark_book_damaged(BookId(id))?;
@@ -313,14 +285,12 @@ where
 }
 
 /// `POST /api/books/{id}/repair`: 200 with the updated book.
-pub async fn repair<B, M, L>(
-    State(state): State<AppState<B, M, L>>,
+pub async fn repair<S>(
+    State(state): State<AppState<S>>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
-    B: BookRepository + Send + 'static,
-    M: MemberRepository + Send + 'static,
-    L: LoanRepository + Send + 'static,
+    S: Store + Send + 'static,
 {
     let mut service = lock(&state);
     service.repair_book(BookId(id))?;
