@@ -4,6 +4,7 @@ pub mod in_memory;
 pub mod json;
 mod records;
 pub mod sqlite;
+pub mod transfer;
 
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;

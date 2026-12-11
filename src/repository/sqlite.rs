@@ -5,6 +5,8 @@
 
 use std::fs;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, ffi, params};
@@ -54,6 +56,10 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;",
 ];
 
+/// How long to wait for another process's write to finish. Libris writes
+/// take milliseconds, so reaching this means something is stuck.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// Stores books, members and loans in an SQLite database.
 #[derive(Debug)]
 pub struct SqliteStore {
@@ -66,12 +72,19 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Opens the database file, creating it (and its directory) if needed,
     /// and brings its schema up to date.
+    ///
+    /// Several processes may open the same file at once (the CLI while
+    /// `serve` runs, say). Write-ahead logging (WAL) lets them read while
+    /// another one writes, and only one writes at a time.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LibrisError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| LibrisError::Storage(e.to_string()))?;
         }
-        Self::start(Connection::open(path).map_err(storage)?)
+        let conn = Connection::open(path).map_err(storage)?;
+        Self::wait_for_locks(&conn)?;
+        use_write_ahead_log(&conn, path)?;
+        Self::start(conn)
     }
 
     /// A database that lives only in memory, for tests.
@@ -79,10 +92,56 @@ impl SqliteStore {
         Self::start(Connection::open_in_memory().map_err(storage)?)
     }
 
+    /// When another process holds the write lock, wait for it (up to
+    /// `LOCK_WAIT`) instead of failing at once with "database is locked".
+    fn wait_for_locks(conn: &Connection) -> Result<(), LibrisError> {
+        conn.busy_timeout(LOCK_WAIT).map_err(storage)
+    }
+
     fn start(mut conn: Connection) -> Result<Self, LibrisError> {
         migrate(&mut conn)?;
         Ok(Self { conn, depth: 0 })
     }
+}
+
+/// Switches the file to write-ahead logging. The setting is stored in the
+/// file, so this only does something the first time.
+///
+/// SQLite does not wait (`busy_timeout`) for a journal mode change: when
+/// several processes open a new file at the same moment, all but one get
+/// "database is locked" at once. So this retries for up to `LOCK_WAIT`.
+fn use_write_ahead_log(conn: &Connection, path: &Path) -> Result<(), LibrisError> {
+    let started = Instant::now();
+    loop {
+        let mode = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+            .and_then(|mode| {
+                if mode.eq_ignore_ascii_case("wal") {
+                    return Ok(mode);
+                }
+                conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+            });
+        match mode {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(LibrisError::Storage(format!(
+                    "could not switch {} to WAL mode (got {mode})",
+                    path.display()
+                )));
+            }
+            Err(e) if is_busy(&e) && started.elapsed() < LOCK_WAIT => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(storage(e)),
+        }
+    }
+}
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    )
 }
 
 /// The schema version after every migration step has run.
@@ -471,6 +530,17 @@ mod tests {
         let reopened = SqliteStore::open(&path).unwrap();
         assert_eq!(reopened.get_book(BookId(1)).unwrap(), book(1));
         assert_eq!(version(&reopened), latest_version());
+    }
+
+    #[test]
+    fn a_database_file_uses_write_ahead_logging() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("libris.db")).unwrap();
+        let mode: String = store
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
     }
 
     #[test]

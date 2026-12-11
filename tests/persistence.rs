@@ -3,23 +3,31 @@ use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
+use libris::repository::Store;
 use libris::repository::json::JsonStore;
+use libris::repository::sqlite::SqliteStore;
 use libris::service::library::LibraryService;
 use tempfile::TempDir;
-
-type Service = LibraryService<JsonStore>;
 
 fn date(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
 }
 
-/// Opens a service on the files in `dir`, like starting the program again.
-fn open(dir: &TempDir) -> Service {
-    LibraryService::new(JsonStore::open(dir.path()).unwrap())
+#[test]
+fn json_data_survives_restarts() {
+    data_survives_restarts(|dir| LibraryService::new(JsonStore::open(dir.path()).unwrap()));
 }
 
 #[test]
-fn data_survives_restarts() {
+fn sqlite_data_survives_restarts() {
+    data_survives_restarts(|dir| {
+        LibraryService::new(SqliteStore::open(dir.path().join("libris.db")).unwrap())
+    });
+}
+
+/// `open` starts the service on the data in `dir`, like starting the
+/// program again.
+fn data_survives_restarts<S: Store>(open: impl Fn(&TempDir) -> LibraryService<S>) {
     let dir = TempDir::new().unwrap();
 
     // First run: add a book and a member, lend the book.

@@ -20,7 +20,6 @@ use libris::domain::book::{Book, BookId, BookStatus};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
 use libris::repository::Store;
-use libris::repository::json::JsonStore;
 use libris::service::library::LibraryService;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -680,15 +679,17 @@ where
     }
 }
 
-/// Opens the JSON data in `data_dir` and serves it over stdin/stdout until
-/// the agent app closes the connection.
-pub fn serve(data_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let service = LibraryService::new(JsonStore::open(data_dir)?);
+/// Serves the library over stdin/stdout until the agent app closes the
+/// connection. `source` (where the data lives) is only for the log line.
+pub fn serve<S>(service: LibraryService<S>, source: &Path) -> Result<(), Box<dyn Error>>
+where
+    S: Store + Send + 'static,
+{
     let server = LibrisServer::new(service);
 
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        eprintln!("libris mcp: serving {} over stdio", data_dir.display());
+        eprintln!("libris mcp: serving {} over stdio", source.display());
         let running = server.serve(rmcp::transport::stdio()).await?;
         running.waiting().await?;
         Ok(())

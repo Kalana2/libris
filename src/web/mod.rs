@@ -14,7 +14,6 @@ use axum::Router;
 use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
 use libris::repository::Store;
-use libris::repository::json::JsonStore;
 use libris::service::library::LibraryService;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -23,14 +22,15 @@ use tower_http::services::{ServeDir, ServeFile};
 /// at once; `Mutex` lets only one of them use it at a time.
 pub type AppState<S> = Arc<Mutex<LibraryService<S>>>;
 
-/// Opens the JSON data in `data_dir` and serves it on `127.0.0.1:port`
-/// until the process stops. If `web_dir` holds a built front end
+/// Serves the library on `127.0.0.1:port` until the process stops. If `web_dir` holds a built front end
 /// (`index.html`), the same server also serves the web UI at `/`.
 ///
 /// `main` is synchronous, so this builds the tokio runtime itself and
 /// blocks on the async server.
-pub fn serve(data_dir: &Path, web_dir: &Path, port: u16) -> Result<(), Box<dyn Error>> {
-    let service = LibraryService::new(JsonStore::open(data_dir)?);
+pub fn serve<S>(service: LibraryService<S>, web_dir: &Path, port: u16) -> Result<(), Box<dyn Error>>
+where
+    S: Store + Send + 'static,
+{
     let has_ui = web_dir.join("index.html").is_file();
     let app = router(service, has_ui.then_some(web_dir));
 
@@ -52,8 +52,8 @@ pub fn serve(data_dir: &Path, web_dir: &Path, port: u16) -> Result<(), Box<dyn E
     })
 }
 
-/// The whole app, over any repositories. `serve` passes the JSON ones;
-/// tests pass the in-memory ones.
+/// The whole app, over any store. `main` passes the SQLite one; tests pass
+/// the in-memory one.
 ///
 /// The API lives under `/api` and answers unknown API URLs with its JSON
 /// 404. With a `web_dir`, every other path serves the built front end; a

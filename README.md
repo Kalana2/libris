@@ -1,7 +1,8 @@
 # Libris
 
 A small library manager written in Rust, with a command-line interface, an
-HTTP JSON API, a web UI and an MCP server for AI agents. Books, members and loans are stored as JSON files.
+HTTP JSON API, a web UI and an MCP server for AI agents. Books, members and
+loans are stored in an SQLite database.
 
 It is also a learning project: a layered codebase that applies SOLID
 principles, design patterns and Rust best practices.
@@ -32,11 +33,38 @@ cargo run -- return --loan 1
 | `overdue` | List open loans past their due date, most overdue first |
 | `serve` | Start the HTTP API and the web UI (see below) |
 | `mcp` | Serve the library to an AI agent over MCP (see below) |
+| `import --from <DIR>`, `export --to <DIR>` | Move a library between JSON files and the database (see below) |
 
 Run `cargo run -- --help` for the options of each command.
 
-Data is saved in `./data` (`books.json`, `members.json`, `loans.json`).
-Use `--data-dir <DIR>` to keep it somewhere else.
+Data is saved in `./data/libris.db`. Use `--data-dir <DIR>` to keep it
+somewhere else.
+
+### Storage
+
+The library lives in one SQLite file. Every change that touches more than
+one thing (lending a book updates the book *and* adds a loan) is a single
+transaction: after a crash or a full disk, either all of it is saved or none
+of it is.
+
+Several Libris processes can use the same data directory at once: the CLI
+while `serve` runs, the web UI and an AI agent over MCP side by side. Each
+sees the others' changes immediately, and writes wait their turn, so nothing
+is lost and the same book cannot be lent twice.
+
+Before v1.4, the library was three JSON files. To move it into the database
+(once, into an empty database):
+
+```bash
+libris --data-dir data import --from data
+```
+
+To write the database out as JSON files, for a backup or to read and diff
+by hand (into a directory with no library yet):
+
+```bash
+libris --data-dir data export --to backup-2026-12-11
+```
 
 ## Web UI
 
@@ -73,10 +101,9 @@ cargo run -- serve              # API at http://127.0.0.1:3000/api
 cargo run -- serve --port 8080
 ```
 
-The server uses the same data directory as the CLI (`--data-dir`). It listens
-on `127.0.0.1` only and has no authentication, so it is meant for your own
-machine. Don't run the server and CLI commands against the same data
-directory at the same time: each one rewrites the whole JSON files.
+The server uses the same data directory as the CLI (`--data-dir`), and both
+can run at the same time. It listens on `127.0.0.1` only and has no
+authentication, so it is meant for your own machine.
 
 | Method and path | Body | Success |
 |---|---|---|
@@ -168,9 +195,6 @@ same rules apply and a refusal comes back with the same message (for example
 *"book 1 is still on loan"*), which the model reads and can act on. The hints
 let agent apps decide what needs your confirmation; destructive tools also ask
 the model to confirm with you first.
-
-Like `serve`, don't run `mcp` against a data directory that another Libris
-process is writing to at the same time.
 
 ## Architecture
 
