@@ -54,6 +54,7 @@ This is a **learning** repo. Follow these rules:
 | Tailwind CSS | Styling, with the Figma v2 tokens as CSS variables (`web/src/index.css`) |
 | TanStack Query, React Router, cmdk, lucide-react | Server data, pages, ⌘K palette, icons |
 | `rmcp` + `schemars` | MCP server (official Rust SDK) and JSON schemas for tool inputs and outputs |
+| `rusqlite` (`bundled`, `chrono`) | SQLite storage, with SQLite compiled in (no system library needed) |
 | oxlint, Prettier, Vitest + Testing Library | Lint, format, tests for `web/` |
 
 ### Commands
@@ -111,7 +112,7 @@ Layered architecture. Dependencies point **inward only**:
 ```
 CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Store (traits)  →  Domain
                                                ↑
-                                 InMemoryStore / JsonStore (implementations)
+                     InMemoryStore / JsonStore / SqliteStore (implementations)
 ```
 
 | Layer | Responsibility | Must NOT |
@@ -169,8 +170,11 @@ libris/
 │   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
 │   ├── repository/
 │   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository, Store
+│   │   ├── records.rs         # stored shapes of the entities, shared by JSON and SQLite
 │   │   ├── in_memory.rs       # InMemoryStore
-│   │   └── json.rs            # JsonStore and its private record types
+│   │   ├── json.rs            # JsonStore
+│   │   ├── sqlite.rs          # SqliteStore, the schema and its migrations
+│   │   └── contract.rs        # tests every Store must pass, run against each store
 │   ├── service/
 │   │   ├── mod.rs
 │   │   └── library.rs         # LibraryService
@@ -403,7 +407,7 @@ feat(domain): add BookStatus with lend/return rules
 | 30 | Connect a real agent | `claude mcp add`, release v1.3.0 | ✅ Done |
 | 31 | Owned values | repositories and service return `Book`, not `&Book` | ✅ Done |
 | 32 | Unit of Work | `Store` trait, transactions, rollback, failure injection | ✅ Done |
-| 33 | `SqliteStore` | `rusqlite`, schema and migrations, contract tests | Planned |
+| 33 | `SqliteStore` | `rusqlite`, schema and migrations, contract tests | ✅ Done |
 | 34 | Switch to SQLite | import/export, multi-process access, release v1.4.0 | Planned |
 
 Update the **Status** column as lessons are completed.

@@ -2,158 +2,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::NaiveDate;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use super::in_memory::InMemoryStore;
+use super::records::{BookRecord, LoanRecord, MemberRecord};
 use super::{BookRepository, LoanRepository, MemberRepository, Store};
-use crate::domain::book::{Book, BookId, BookStatus};
+use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
-
-// ---------------------------------------------------------------------------
-// Records: how entities look in the JSON files. Private, so the domain never
-// depends on the storage format.
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Serialize, Deserialize)]
-struct BookRecord {
-    id: u32,
-    title: String,
-    author: String,
-    year: u16,
-    pages: u16,
-    status: StatusRecord,
-}
-
-/// The on-disk names of the book states, independent of the domain enum.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum StatusRecord {
-    Available,
-    Borrowed,
-    Lost,
-    Damaged,
-}
-
-impl From<BookStatus> for StatusRecord {
-    fn from(status: BookStatus) -> Self {
-        match status {
-            BookStatus::Available => StatusRecord::Available,
-            BookStatus::Borrowed => StatusRecord::Borrowed,
-            BookStatus::Lost => StatusRecord::Lost,
-            BookStatus::Damaged => StatusRecord::Damaged,
-        }
-    }
-}
-
-impl From<&Book> for BookRecord {
-    fn from(book: &Book) -> Self {
-        Self {
-            id: book.id().0,
-            title: book.title().to_string(),
-            author: book.author().to_string(),
-            year: book.year(),
-            pages: book.pages(),
-            status: book.status().into(),
-        }
-    }
-}
-
-impl TryFrom<BookRecord> for Book {
-    type Error = LibrisError;
-
-    /// Rebuilds a book through the builder, so a bad record is rejected
-    /// exactly like bad user input.
-    fn try_from(record: BookRecord) -> Result<Self, LibrisError> {
-        let mut book = Book::builder()
-            .id(BookId(record.id))
-            .title(record.title)
-            .author(record.author)
-            .year(record.year)
-            .pages(record.pages)
-            .build()?;
-        match record.status {
-            StatusRecord::Available => {}
-            StatusRecord::Borrowed => book.lend()?,
-            StatusRecord::Lost => book.mark_lost(),
-            StatusRecord::Damaged => book.mark_damaged(),
-        }
-        Ok(book)
-    }
-}
-
-/// The borrowing limit is not stored: it is a constant of `Member`, so
-/// there is nothing in the file that could disagree with the code.
-#[derive(Debug, Serialize, Deserialize)]
-struct MemberRecord {
-    id: u32,
-    name: String,
-    email: String,
-}
-
-impl From<&Member> for MemberRecord {
-    fn from(member: &Member) -> Self {
-        Self {
-            id: member.id().0,
-            name: member.name().to_string(),
-            email: member.email().to_string(),
-        }
-    }
-}
-
-impl TryFrom<MemberRecord> for Member {
-    type Error = LibrisError;
-
-    /// Goes through `Member::new`, so the name and email rules apply.
-    fn try_from(record: MemberRecord) -> Result<Self, LibrisError> {
-        Member::new(MemberId(record.id), record.name, record.email)
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct LoanRecord {
-    id: u32,
-    book_id: u32,
-    member_id: u32,
-    loan_date: NaiveDate,
-    due_date: NaiveDate,
-    return_date: Option<NaiveDate>,
-}
-
-impl From<&Loan> for LoanRecord {
-    fn from(loan: &Loan) -> Self {
-        Self {
-            id: loan.id().0,
-            book_id: loan.book_id().0,
-            member_id: loan.member_id().0,
-            loan_date: loan.loan_date(),
-            due_date: loan.due_date(),
-            return_date: loan.return_date(),
-        }
-    }
-}
-
-impl TryFrom<LoanRecord> for Loan {
-    type Error = LibrisError;
-
-    /// Goes through `Loan::new` and `mark_returned`, so the date rules apply.
-    fn try_from(record: LoanRecord) -> Result<Self, LibrisError> {
-        let mut loan = Loan::new(
-            LoanId(record.id),
-            BookId(record.book_id),
-            MemberId(record.member_id),
-            record.loan_date,
-            record.due_date,
-        )?;
-        if let Some(returned) = record.return_date {
-            loan.mark_returned(returned)?;
-        }
-        Ok(loan)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // File helpers shared by every JSON repository.
@@ -395,6 +253,8 @@ impl Store for JsonStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::book::BookStatus;
+    use chrono::NaiveDate;
     use tempfile::tempdir;
 
     fn book(id: u32) -> Book {
