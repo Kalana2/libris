@@ -56,10 +56,10 @@ impl BookRepository for InMemoryStore {
         self.books.remove(&id).ok_or(LibrisError::BookNotFound(id))
     }
 
-    fn list_books(&self) -> Vec<Book> {
+    fn list_books(&self) -> Result<Vec<Book>, LibrisError> {
         let mut books: Vec<Book> = self.books.values().cloned().collect();
         books.sort_by_key(|b| b.id().0);
-        books
+        Ok(books)
     }
 }
 
@@ -97,10 +97,10 @@ impl MemberRepository for InMemoryStore {
             .ok_or(LibrisError::MemberNotFound(id))
     }
 
-    fn list_members(&self) -> Vec<Member> {
+    fn list_members(&self) -> Result<Vec<Member>, LibrisError> {
         let mut members: Vec<Member> = self.members.values().cloned().collect();
         members.sort_by_key(|m| m.id().0);
-        members
+        Ok(members)
     }
 }
 
@@ -132,10 +132,10 @@ impl LoanRepository for InMemoryStore {
         }
     }
 
-    fn list_loans(&self) -> Vec<Loan> {
+    fn list_loans(&self) -> Result<Vec<Loan>, LibrisError> {
         let mut loans: Vec<Loan> = self.loans.values().cloned().collect();
         loans.sort_by_key(|l| l.id().0);
-        loans
+        Ok(loans)
     }
 }
 
@@ -236,7 +236,12 @@ mod tests {
         repo.add_member(member(3)).unwrap();
         repo.add_member(member(1)).unwrap();
         repo.add_member(member(2)).unwrap();
-        let ids: Vec<u32> = repo.list_members().iter().map(|m| m.id().0).collect();
+        let ids: Vec<u32> = repo
+            .list_members()
+            .unwrap()
+            .iter()
+            .map(|m| m.id().0)
+            .collect();
         assert_eq!(ids, vec![1, 2, 3]);
     }
 
@@ -302,7 +307,12 @@ mod tests {
         repo.add_book(book(3)).unwrap();
         repo.add_book(book(1)).unwrap();
         repo.add_book(book(2)).unwrap();
-        let ids: Vec<u32> = repo.list_books().iter().map(|b| b.id().0).collect();
+        let ids: Vec<u32> = repo
+            .list_books()
+            .unwrap()
+            .iter()
+            .map(|b| b.id().0)
+            .collect();
         assert_eq!(ids, vec![1, 2, 3]);
     }
 
@@ -364,7 +374,12 @@ mod tests {
         repo.add_loan(loan(3)).unwrap();
         repo.add_loan(loan(1)).unwrap();
         repo.add_loan(loan(2)).unwrap();
-        let ids: Vec<u32> = repo.list_loans().iter().map(|l| l.id().0).collect();
+        let ids: Vec<u32> = repo
+            .list_loans()
+            .unwrap()
+            .iter()
+            .map(|l| l.id().0)
+            .collect();
         assert_eq!(ids, vec![1, 2, 3]);
     }
 
@@ -382,10 +397,15 @@ mod tests {
         });
 
         assert_eq!(result, Err(LibrisError::BookLost));
-        let ids: Vec<u32> = store.list_books().iter().map(|b| b.id().0).collect();
+        let ids: Vec<u32> = store
+            .list_books()
+            .unwrap()
+            .iter()
+            .map(|b| b.id().0)
+            .collect();
         assert_eq!(ids, vec![1]);
-        assert!(store.list_members().is_empty());
-        assert!(store.list_loans().is_empty());
+        assert!(store.list_members().unwrap().is_empty());
+        assert!(store.list_loans().unwrap().is_empty());
     }
 
     #[test]
@@ -399,8 +419,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(value, 42);
-        assert_eq!(store.list_books().len(), 1);
-        assert_eq!(store.list_members().len(), 1);
+        assert_eq!(store.list_books().unwrap().len(), 1);
+        assert_eq!(store.list_members().unwrap().len(), 1);
     }
 
     #[test]
@@ -417,7 +437,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let ids: Vec<u32> = store.list_books().iter().map(|b| b.id().0).collect();
+        let ids: Vec<u32> = store
+            .list_books()
+            .unwrap()
+            .iter()
+            .map(|b| b.id().0)
+            .collect();
         assert_eq!(ids, vec![1]);
     }
 }

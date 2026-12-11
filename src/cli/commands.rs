@@ -40,9 +40,9 @@ where
             service.add_book(book)?;
             Ok(message)
         }
-        Command::ListBooks => Ok(book_lines(&service.list_books(), "no books")),
+        Command::ListBooks => Ok(book_lines(&service.list_books()?, "no books")),
         Command::FindBook { text } => {
-            Ok(book_lines(&service.find_books(&text), "no matching books"))
+            Ok(book_lines(&service.find_books(&text)?, "no matching books"))
         }
         Command::RemoveBook { id } => {
             let book = service.remove_book(BookId(id))?;
@@ -67,7 +67,7 @@ where
             Ok(message)
         }
         Command::ListMembers => {
-            let members = service.list_members();
+            let members = service.list_members()?;
             if members.is_empty() {
                 return Ok("no members".to_string());
             }
@@ -83,7 +83,7 @@ where
             ))
         }
         Command::Overdue { date } => {
-            let overdue = service.overdue_loans(date.unwrap_or(today));
+            let overdue = service.overdue_loans(date.unwrap_or(today))?;
             if overdue.is_empty() {
                 return Ok("no overdue loans".to_string());
             }

@@ -256,7 +256,7 @@ impl JsonStore {
     fn save_books(&self) -> Result<(), LibrisError> {
         let records: Vec<BookRecord> = self
             .inner
-            .list_books()
+            .list_books()?
             .iter()
             .map(BookRecord::from)
             .collect();
@@ -266,7 +266,7 @@ impl JsonStore {
     fn save_members(&self) -> Result<(), LibrisError> {
         let records: Vec<MemberRecord> = self
             .inner
-            .list_members()
+            .list_members()?
             .iter()
             .map(MemberRecord::from)
             .collect();
@@ -276,7 +276,7 @@ impl JsonStore {
     fn save_loans(&self) -> Result<(), LibrisError> {
         let records: Vec<LoanRecord> = self
             .inner
-            .list_loans()
+            .list_loans()?
             .iter()
             .map(LoanRecord::from)
             .collect();
@@ -311,7 +311,7 @@ impl BookRepository for JsonStore {
         Ok(book)
     }
 
-    fn list_books(&self) -> Vec<Book> {
+    fn list_books(&self) -> Result<Vec<Book>, LibrisError> {
         self.inner.list_books()
     }
 }
@@ -337,7 +337,7 @@ impl MemberRepository for JsonStore {
         Ok(member)
     }
 
-    fn list_members(&self) -> Vec<Member> {
+    fn list_members(&self) -> Result<Vec<Member>, LibrisError> {
         self.inner.list_members()
     }
 }
@@ -357,7 +357,7 @@ impl LoanRepository for JsonStore {
         self.saved(Self::save_loans)
     }
 
-    fn list_loans(&self) -> Vec<Loan> {
+    fn list_loans(&self) -> Result<Vec<Loan>, LibrisError> {
         self.inner.list_loans()
     }
 }
@@ -412,9 +412,9 @@ mod tests {
     fn missing_files_mean_an_empty_store() {
         let dir = tempdir().unwrap();
         let repo = JsonStore::open(dir.path()).unwrap();
-        assert!(repo.list_books().is_empty());
-        assert!(repo.list_members().is_empty());
-        assert!(repo.list_loans().is_empty());
+        assert!(repo.list_books().unwrap().is_empty());
+        assert!(repo.list_members().unwrap().is_empty());
+        assert!(repo.list_loans().unwrap().is_empty());
     }
 
     #[test]
@@ -426,7 +426,12 @@ mod tests {
         drop(repo);
 
         let reopened = JsonStore::open(dir.path()).unwrap();
-        let ids: Vec<u32> = reopened.list_books().iter().map(|b| b.id().0).collect();
+        let ids: Vec<u32> = reopened
+            .list_books()
+            .unwrap()
+            .iter()
+            .map(|b| b.id().0)
+            .collect();
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(reopened.get_book(BookId(1)).unwrap(), book(1));
     }
@@ -450,7 +455,12 @@ mod tests {
         drop(repo);
 
         let reopened = JsonStore::open(dir.path()).unwrap();
-        let statuses: Vec<BookStatus> = reopened.list_books().iter().map(|b| b.status()).collect();
+        let statuses: Vec<BookStatus> = reopened
+            .list_books()
+            .unwrap()
+            .iter()
+            .map(|b| b.status())
+            .collect();
         assert_eq!(
             statuses,
             vec![
@@ -470,7 +480,13 @@ mod tests {
         repo.remove_book(BookId(1)).unwrap();
         drop(repo);
 
-        assert!(JsonStore::open(dir.path()).unwrap().list_books().is_empty());
+        assert!(
+            JsonStore::open(dir.path())
+                .unwrap()
+                .list_books()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -562,7 +578,12 @@ mod tests {
         drop(repo);
 
         let reopened = JsonStore::open(dir.path()).unwrap();
-        let ids: Vec<u32> = reopened.list_members().iter().map(|m| m.id().0).collect();
+        let ids: Vec<u32> = reopened
+            .list_members()
+            .unwrap()
+            .iter()
+            .map(|m| m.id().0)
+            .collect();
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(reopened.get_member(MemberId(1)).unwrap(), member(1));
     }
@@ -579,7 +600,7 @@ mod tests {
         drop(repo);
 
         let reopened = JsonStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.list_members().len(), 1);
+        assert_eq!(reopened.list_members().unwrap().len(), 1);
         assert_eq!(reopened.get_member(MemberId(1)).unwrap().name(), "Alicia");
     }
 
@@ -611,7 +632,7 @@ mod tests {
         drop(repo);
 
         let reopened = JsonStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.list_loans().len(), 2);
+        assert_eq!(reopened.list_loans().unwrap().len(), 2);
         assert_eq!(reopened.get_loan(LoanId(1)).unwrap(), loan(1));
         assert_eq!(
             reopened.get_loan(LoanId(2)).unwrap().return_date(),
@@ -676,8 +697,8 @@ mod tests {
         assert!(books.exists());
 
         let reopened = JsonStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.list_books().len(), 1);
-        assert_eq!(reopened.list_members().len(), 1);
+        assert_eq!(reopened.list_books().unwrap().len(), 1);
+        assert_eq!(reopened.list_members().unwrap().len(), 1);
     }
 
     #[test]
@@ -696,7 +717,7 @@ mod tests {
 
         assert_eq!(result, Err(LibrisError::BookLost));
         assert!(store.get_book(BookId(1)).unwrap().is_available());
-        assert!(store.list_loans().is_empty());
+        assert!(store.list_loans().unwrap().is_empty());
         assert!(!dir.path().join("loans.json").exists());
         let reopened = JsonStore::open(dir.path()).unwrap();
         assert!(reopened.get_book(BookId(1)).unwrap().is_available());

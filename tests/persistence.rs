@@ -45,10 +45,10 @@ fn data_survives_restarts() {
     // Second run: everything is still there, and the book is still out.
     {
         let mut s = open(&dir);
-        assert_eq!(s.list_books().len(), 1);
-        assert_eq!(s.list_members().len(), 1);
-        assert_eq!(s.loans().len(), 1);
-        assert!(!s.list_books()[0].is_available());
+        assert_eq!(s.list_books().unwrap().len(), 1);
+        assert_eq!(s.list_members().unwrap().len(), 1);
+        assert_eq!(s.loans().unwrap().len(), 1);
+        assert!(!s.list_books().unwrap()[0].is_available());
         assert_eq!(
             s.lend_book(BookId(1), MemberId(1), date(2026, 1, 2)),
             Err(LibrisError::BookAlreadyBorrowed)
@@ -60,7 +60,7 @@ fn data_survives_restarts() {
     // Third run: the return was saved, and loan IDs continue from the files.
     {
         let mut s = open(&dir);
-        assert!(s.list_books()[0].is_available());
+        assert!(s.list_books().unwrap()[0].is_available());
         assert!(s.get_loan(LoanId(1)).unwrap().is_returned());
         let id = s
             .lend_book(BookId(1), MemberId(1), date(2026, 1, 11))

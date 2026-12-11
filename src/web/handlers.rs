@@ -55,17 +55,17 @@ pub struct BookQuery {
 pub async fn list_books<S>(
     State(state): State<AppState<S>>,
     AppQuery(query): AppQuery<BookQuery>,
-) -> Json<Vec<BookDto>>
+) -> Result<Json<Vec<BookDto>>, ApiError>
 where
     S: Store + Send + 'static,
 {
     let service = lock(&state);
     let search = query.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let books = match search {
-        Some(text) => service.find_books(text),
-        None => service.list_books(),
+        Some(text) => service.find_books(text)?,
+        None => service.list_books()?,
     };
-    Json(books.iter().map(BookDto::from).collect())
+    Ok(Json(books.iter().map(BookDto::from).collect()))
 }
 
 /// `GET /api/books/{id}`
@@ -82,21 +82,25 @@ where
 }
 
 /// `GET /api/members`
-pub async fn list_members<S>(State(state): State<AppState<S>>) -> Json<Vec<MemberDto>>
+pub async fn list_members<S>(
+    State(state): State<AppState<S>>,
+) -> Result<Json<Vec<MemberDto>>, ApiError>
 where
     S: Store + Send + 'static,
 {
     let service = lock(&state);
-    Json(service.list_members().iter().map(MemberDto::from).collect())
+    let members = service.list_members()?;
+    Ok(Json(members.iter().map(MemberDto::from).collect()))
 }
 
 /// `GET /api/loans`
-pub async fn list_loans<S>(State(state): State<AppState<S>>) -> Json<Vec<LoanDto>>
+pub async fn list_loans<S>(State(state): State<AppState<S>>) -> Result<Json<Vec<LoanDto>>, ApiError>
 where
     S: Store + Send + 'static,
 {
     let service = lock(&state);
-    Json(service.loans().iter().map(LoanDto::from).collect())
+    let loans = service.loans()?;
+    Ok(Json(loans.iter().map(LoanDto::from).collect()))
 }
 
 /// `GET /api/loans/{id}`
@@ -121,19 +125,19 @@ pub struct DateQuery {
 pub async fn overdue_loans<S>(
     State(state): State<AppState<S>>,
     AppQuery(query): AppQuery<DateQuery>,
-) -> Json<Vec<OverdueDto>>
+) -> Result<Json<Vec<OverdueDto>>, ApiError>
 where
     S: Store + Send + 'static,
 {
     let service = lock(&state);
     let today = date_or_today(query.date);
-    Json(
-        service
-            .overdue_loans(today)
+    let overdue = service.overdue_loans(today)?;
+    Ok(Json(
+        overdue
             .into_iter()
             .map(|(loan, days)| OverdueDto::new(&loan, days))
             .collect(),
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------

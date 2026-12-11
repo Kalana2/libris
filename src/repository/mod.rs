@@ -13,6 +13,9 @@ use crate::domain::member::{Member, MemberId};
 /// storage: a database has no long-lived objects to point into, and the
 /// caller must not depend on how a repository keeps its data.
 ///
+/// Every method returns `Result`, reads included: reading a database can
+/// fail, and an empty list in place of an error would be a wrong answer.
+///
 /// The method names say which entity they are for (`add_book`, not `add`),
 /// because one store implements all three traits: with plain `add` on each,
 /// `store.add(..)` would be ambiguous.
@@ -29,7 +32,7 @@ pub trait BookRepository {
     fn remove_book(&mut self, id: BookId) -> Result<Book, LibrisError>;
 
     /// All books, ordered by ID.
-    fn list_books(&self) -> Vec<Book>;
+    fn list_books(&self) -> Result<Vec<Book>, LibrisError>;
 }
 
 /// Storage for members. Kept separate from `BookRepository` so a user
@@ -47,7 +50,7 @@ pub trait MemberRepository {
     fn remove_member(&mut self, id: MemberId) -> Result<Member, LibrisError>;
 
     /// All members, ordered by ID.
-    fn list_members(&self) -> Vec<Member>;
+    fn list_members(&self) -> Result<Vec<Member>, LibrisError>;
 }
 
 /// Storage for loans. Loans are history, so there is no `remove`.
@@ -61,7 +64,7 @@ pub trait LoanRepository {
     fn update_loan(&mut self, loan: Loan) -> Result<(), LibrisError>;
 
     /// All loans, ordered by ID.
-    fn list_loans(&self) -> Vec<Loan>;
+    fn list_loans(&self) -> Result<Vec<Loan>, LibrisError>;
 }
 
 /// All the storage the service needs, plus transactions (the Unit of Work

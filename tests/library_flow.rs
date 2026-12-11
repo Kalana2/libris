@@ -37,7 +37,7 @@ fn lend_return_and_lend_again() {
         .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
         .unwrap();
     assert_eq!(loan_id, LoanId(1));
-    assert_eq!(s.loans()[0].due_date(), date(2026, 1, 15));
+    assert_eq!(s.loans().unwrap()[0].due_date(), date(2026, 1, 15));
 
     // A second lend of the same book fails while it is out.
     assert_eq!(
@@ -46,7 +46,7 @@ fn lend_return_and_lend_again() {
     );
 
     s.return_book(loan_id, date(2026, 1, 10)).unwrap();
-    assert!(s.loans()[0].is_returned());
+    assert!(s.loans().unwrap()[0].is_returned());
 
     // Available again.
     assert!(
@@ -63,11 +63,11 @@ fn overdue_loan_is_reported_until_returned() {
         .unwrap();
 
     let late = date(2026, 2, 1);
-    assert!(s.loans()[0].is_overdue(late));
-    assert_eq!(s.loans()[0].days_overdue(late), Some(17));
+    assert!(s.loans().unwrap()[0].is_overdue(late));
+    assert_eq!(s.loans().unwrap()[0].days_overdue(late), Some(17));
 
     s.return_book(loan_id, late).unwrap();
-    assert!(!s.loans()[0].is_overdue(late));
+    assert!(!s.loans().unwrap()[0].is_overdue(late));
 }
 
 #[test]

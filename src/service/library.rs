@@ -34,7 +34,7 @@ impl<S: Store> LibraryService<S> {
     }
 
     /// All books, ordered by ID.
-    pub fn list_books(&self) -> Vec<Book> {
+    pub fn list_books(&self) -> Result<Vec<Book>, LibrisError> {
         self.store.list_books()
     }
 
@@ -44,12 +44,12 @@ impl<S: Store> LibraryService<S> {
     }
 
     /// All members, ordered by ID.
-    pub fn list_members(&self) -> Vec<Member> {
+    pub fn list_members(&self) -> Result<Vec<Member>, LibrisError> {
         self.store.list_members()
     }
 
     /// All loans, ordered by ID.
-    pub fn loans(&self) -> Vec<Loan> {
+    pub fn loans(&self) -> Result<Vec<Loan>, LibrisError> {
         self.store.list_loans()
     }
 
@@ -58,16 +58,16 @@ impl<S: Store> LibraryService<S> {
     }
 
     /// Books whose title or author contains `text`, ignoring case.
-    pub fn find_books(&self, text: &str) -> Vec<Book> {
+    pub fn find_books(&self, text: &str) -> Result<Vec<Book>, LibrisError> {
         let needle = text.to_lowercase();
-        self.store
-            .list_books()
+        let books = self.store.list_books()?;
+        Ok(books
             .into_iter()
             .filter(|b| {
                 b.title().to_lowercase().contains(&needle)
                     || b.author().to_lowercase().contains(&needle)
             })
-            .collect()
+            .collect())
     }
 
     /// Removes a book. A book with an open loan cannot be removed.
@@ -109,15 +109,15 @@ impl<S: Store> LibraryService<S> {
 
     /// Open loans past their due date with the number of days late,
     /// most overdue first.
-    pub fn overdue_loans(&self, today: NaiveDate) -> Vec<(Loan, i64)> {
+    pub fn overdue_loans(&self, today: NaiveDate) -> Result<Vec<(Loan, i64)>, LibrisError> {
         let mut overdue: Vec<(Loan, i64)> = self
             .store
-            .list_loans()
+            .list_loans()?
             .into_iter()
             .filter_map(|loan| loan.days_overdue(today).map(|days| (loan, days)))
             .collect();
         overdue.sort_by_key(|(loan, days)| (Reverse(*days), loan.id().0));
-        overdue
+        Ok(overdue)
     }
 
     /// Lends a book to a member for `LOAN_DAYS` days.
@@ -149,7 +149,7 @@ impl<S: Store> LibraryService<S> {
     ///
     /// let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
     /// let loan_id = service.lend_book(BookId(1), MemberId(1), today).unwrap();
-    /// assert_eq!(service.loans()[0].id(), loan_id);
+    /// assert_eq!(service.loans().unwrap()[0].id(), loan_id);
     /// ```
     pub fn lend_book(
         &mut self,
@@ -163,7 +163,7 @@ impl<S: Store> LibraryService<S> {
             let due = today
                 .checked_add_days(Days::new(LOAN_DAYS))
                 .ok_or(LibrisError::DateOutOfRange)?;
-            let loan_id = next_loan_id(store);
+            let loan_id = next_loan_id(store)?;
             let loan = Loan::new(loan_id, book_id, member_id, today, due)?;
 
             let mut book = store.get_book(book_id)?;
@@ -203,7 +203,7 @@ where
 {
     store.get_book(id)?;
     let on_loan = store
-        .list_loans()
+        .list_loans()?
         .iter()
         .any(|l| l.book_id() == id && !l.is_returned());
     if on_loan {
@@ -226,9 +226,9 @@ fn change_book<S: BookRepository>(
 
 /// One more than the highest loan ID in storage, so IDs stay unique
 /// across runs.
-fn next_loan_id<S: LoanRepository>(store: &S) -> LoanId {
-    let highest = store.list_loans().iter().map(|l| l.id().0).max();
-    LoanId(highest.map_or(1, |h| h.saturating_add(1)))
+fn next_loan_id<S: LoanRepository>(store: &S) -> Result<LoanId, LibrisError> {
+    let highest = store.list_loans()?.iter().map(|l| l.id().0).max();
+    Ok(LoanId(highest.map_or(1, |h| h.saturating_add(1))))
 }
 
 #[cfg(test)]
@@ -263,15 +263,15 @@ mod tests {
     #[test]
     fn list_books_returns_added_books() {
         let s = service();
-        assert_eq!(s.list_books().len(), 1);
-        assert_eq!(s.list_books()[0].id(), BookId(1));
+        assert_eq!(s.list_books().unwrap().len(), 1);
+        assert_eq!(s.list_books().unwrap()[0].id(), BookId(1));
     }
 
     #[test]
     fn list_members_returns_added_members() {
         let s = service();
-        assert_eq!(s.list_members().len(), 1);
-        assert_eq!(s.list_members()[0].id(), MemberId(1));
+        assert_eq!(s.list_members().unwrap().len(), 1);
+        assert_eq!(s.list_members().unwrap()[0].id(), MemberId(1));
     }
 
     #[test]
@@ -294,8 +294,8 @@ mod tests {
             .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
         assert_eq!(id, LoanId(1));
-        assert_eq!(s.loans().len(), 1);
-        assert_eq!(s.loans()[0].due_date(), date(2026, 1, 15));
+        assert_eq!(s.loans().unwrap().len(), 1);
+        assert_eq!(s.loans().unwrap()[0].due_date(), date(2026, 1, 15));
     }
 
     #[test]
@@ -305,7 +305,7 @@ mod tests {
             s.lend_book(BookId(1), MemberId(9), date(2026, 1, 1)),
             Err(LibrisError::MemberNotFound(MemberId(9)))
         );
-        assert!(s.loans().is_empty());
+        assert!(s.loans().unwrap().is_empty());
     }
 
     #[test]
@@ -315,7 +315,7 @@ mod tests {
             s.lend_book(BookId(9), MemberId(1), date(2026, 1, 1)),
             Err(LibrisError::BookNotFound(BookId(9)))
         );
-        assert!(s.loans().is_empty());
+        assert!(s.loans().unwrap().is_empty());
     }
 
     #[test]
@@ -327,7 +327,7 @@ mod tests {
             s.lend_book(BookId(1), MemberId(1), date(2026, 1, 2)),
             Err(LibrisError::BookAlreadyBorrowed)
         );
-        assert_eq!(s.loans().len(), 1);
+        assert_eq!(s.loans().unwrap().len(), 1);
     }
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
             .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
         assert_eq!(s.return_book(id, date(2026, 1, 5)), Ok(()));
-        assert_eq!(s.loans()[0].return_date(), Some(date(2026, 1, 5)));
+        assert_eq!(s.loans().unwrap()[0].return_date(), Some(date(2026, 1, 5)));
         // The book can be lent again.
         assert!(
             s.lend_book(BookId(1), MemberId(1), date(2026, 1, 6))
@@ -381,7 +381,7 @@ mod tests {
             s.return_book(id, date(2026, 1, 5)),
             Err(LibrisError::BookLost)
         );
-        assert!(!s.loans()[0].is_returned());
+        assert!(!s.loans().unwrap()[0].is_returned());
     }
 
     #[test]
@@ -421,7 +421,7 @@ mod tests {
         s.lend_book(BookId(3), MemberId(1), date(2026, 2, 1))
             .unwrap(); // due 02-15
 
-        let overdue = s.overdue_loans(date(2026, 2, 1));
+        let overdue = s.overdue_loans(date(2026, 2, 1)).unwrap();
         let summary: Vec<(u32, i64)> = overdue.iter().map(|(l, d)| (l.book_id().0, *d)).collect();
         assert_eq!(summary, vec![(2, 17), (1, 13)]); // book 3 is not due yet
     }
@@ -433,7 +433,7 @@ mod tests {
             .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
         s.return_book(id, date(2026, 1, 20)).unwrap();
-        assert!(s.overdue_loans(date(2026, 3, 1)).is_empty());
+        assert!(s.overdue_loans(date(2026, 3, 1)).unwrap().is_empty());
     }
 
     #[test]
@@ -441,8 +441,8 @@ mod tests {
         let mut s = service();
         s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
-        assert!(s.overdue_loans(date(2026, 1, 15)).is_empty());
-        assert_eq!(s.overdue_loans(date(2026, 1, 16)).len(), 1);
+        assert!(s.overdue_loans(date(2026, 1, 15)).unwrap().is_empty());
+        assert_eq!(s.overdue_loans(date(2026, 1, 16)).unwrap().len(), 1);
     }
 
     #[test]
@@ -458,8 +458,13 @@ mod tests {
             .unwrap();
         s.add_book(emma).unwrap();
 
-        let ids =
-            |text: &str| -> Vec<u32> { s.find_books(text).iter().map(|b| b.id().0).collect() };
+        let ids = |text: &str| -> Vec<u32> {
+            s.find_books(text)
+                .unwrap()
+                .iter()
+                .map(|b| b.id().0)
+                .collect()
+        };
         assert_eq!(ids("DUNE"), vec![1]);
         assert_eq!(ids("herbert"), vec![1]);
         assert_eq!(ids("austen"), vec![2]);
@@ -471,7 +476,7 @@ mod tests {
     fn remove_book_deletes_it() {
         let mut s = service();
         assert_eq!(s.remove_book(BookId(1)).unwrap().id(), BookId(1));
-        assert!(s.list_books().is_empty());
+        assert!(s.list_books().unwrap().is_empty());
     }
 
     #[test]
@@ -493,7 +498,7 @@ mod tests {
             s.remove_book(BookId(1)),
             Err(LibrisError::BookStillBorrowed(BookId(1)))
         );
-        assert_eq!(s.list_books().len(), 1);
+        assert_eq!(s.list_books().unwrap().len(), 1);
 
         s.return_book(loan, date(2026, 1, 5)).unwrap();
         assert!(s.remove_book(BookId(1)).is_ok());
@@ -576,6 +581,7 @@ mod tests {
     enum FailOn {
         AddLoan,
         UpdateLoan,
+        ListLoans,
     }
 
     /// An `InMemoryStore` that fails one kind of write on purpose, like a
@@ -609,7 +615,7 @@ mod tests {
         fn remove_book(&mut self, id: BookId) -> Result<Book, LibrisError> {
             self.inner.remove_book(id)
         }
-        fn list_books(&self) -> Vec<Book> {
+        fn list_books(&self) -> Result<Vec<Book>, LibrisError> {
             self.inner.list_books()
         }
     }
@@ -627,7 +633,7 @@ mod tests {
         fn remove_member(&mut self, id: MemberId) -> Result<Member, LibrisError> {
             self.inner.remove_member(id)
         }
-        fn list_members(&self) -> Vec<Member> {
+        fn list_members(&self) -> Result<Vec<Member>, LibrisError> {
             self.inner.list_members()
         }
     }
@@ -644,7 +650,8 @@ mod tests {
             self.check(FailOn::UpdateLoan)?;
             self.inner.update_loan(loan)
         }
-        fn list_loans(&self) -> Vec<Loan> {
+        fn list_loans(&self) -> Result<Vec<Loan>, LibrisError> {
+            self.check(FailOn::ListLoans)?;
             self.inner.list_loans()
         }
     }
@@ -694,7 +701,7 @@ mod tests {
         // The book was updated before the loan write failed; the
         // transaction undid it.
         assert!(s.get_book(BookId(1)).unwrap().is_available());
-        assert!(s.loans().is_empty());
+        assert!(s.loans().unwrap().is_empty());
     }
 
     #[test]
@@ -715,5 +722,20 @@ mod tests {
         s.store.fail_on = None;
         assert_eq!(s.return_book(id, date(2026, 1, 5)), Ok(()));
         assert!(s.get_book(BookId(1)).unwrap().is_available());
+    }
+
+    #[test]
+    fn a_failed_read_is_an_error_not_an_empty_list() {
+        let mut s = failing_service();
+        s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .unwrap();
+        s.store.fail_on = Some(FailOn::ListLoans);
+        let disk_full = Err(LibrisError::Storage("disk full".into()));
+
+        // With an empty list, the book would look free of loans and be
+        // removed, and the next loan would get ID 1 again.
+        assert_eq!(s.remove_book(BookId(1)).map(|_| ()), disk_full);
+        assert_eq!(s.loans().map(|_| ()), disk_full);
+        assert!(s.get_book(BookId(1)).is_ok());
     }
 }
