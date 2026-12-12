@@ -1,0 +1,84 @@
+\chapter*{How to read this guide}
+\addcontentsline{toc}{chapter}{How to read this guide}
+\markboth{How to read this guide}{}
+
+Libris is a library manager: books, members and loans. It started as one Rust struct and grew,
+one small lesson at a time, into a command-line tool, an HTTP API, a React web UI, an MCP server
+that AI agents can use, and an SQLite database that several programs share safely. This guide
+walks through every lesson in the order it was built.
+
+Each lesson follows the same shape:
+
+\begin{itemize}
+  \item \textbf{What was built}, with the real code from the repository (sometimes shortened, never
+    invented). Where later lessons changed the code, the guide shows the version that stands today
+    and says what changed.
+  \item \textbf{Why} it was built that way, in a blue box.
+  \item \textbf{Without it}, in an amber box: what breaks, or what you pay, if you skip the idea.
+  \item \textbf{In Python and C++}, in a grey box, wherever comparing helps.
+  \item \textbf{An exercise}, in a green box, to try the idea yourself.
+\end{itemize}
+
+\section*{The shape of the system}
+
+Everything points inward. The outer rings (the command line, HTTP, MCP) only translate between
+the outside world and the service. The service runs the use cases. The domain holds the rules.
+Storage sits behind traits, so the service never knows which database it is talking to.
+
+\begin{center}
+\begin{tikzpicture}[
+  font=\sffamily\small,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=3pt,fill=white,minimum height=9mm,
+    inner xsep=8pt,align=center},
+  door/.style={box,fill=cmpsoft},
+  core/.style={box,fill=accentsoft,draw=accent},
+  arrow/.style={-{Stealth[length=2.2mm]},line width=0.6pt,color=muted}]
+  \node[door] (cli) {CLI\\\scriptsize\color{muted}clap};
+  \node[door,right=6mm of cli] (web) {HTTP API + web UI\\\scriptsize\color{muted}axum, React};
+  \node[door,right=6mm of web] (mcp) {MCP server\\\scriptsize\color{muted}rmcp, stdio};
+  \node[core,below=10mm of web,minimum width=62mm] (svc) {\textbf{LibraryService}, \textbf{AccountService}\\\scriptsize\color{muted}use cases, transactions};
+  \node[core,below=8mm of svc,minimum width=62mm] (dom) {\textbf{Domain}\\\scriptsize\color{muted}Book, Member, Loan, User, LibrisError};
+  \node[box,right=10mm of svc,minimum width=34mm] (store) {\textbf{Store} traits\\\scriptsize\color{muted}repositories};
+  \node[box,below=8mm of store,minimum width=34mm] (impl) {InMemory / Json / Sqlite};
+  \draw[arrow] (cli.south) -- (svc.north -| cli.south);
+  \draw[arrow] (web) -- (svc);
+  \draw[arrow] (mcp.south) -- (svc.north -| mcp.south);
+  \draw[arrow] (svc) -- (dom);
+  \draw[arrow] (svc) -- (store);
+  \draw[arrow] (impl) -- (store);
+  \draw[arrow] (impl.west) -- (dom.east);
+\end{tikzpicture}
+\end{center}
+
+\section*{Conventions in the code}
+
+These rules hold everywhere in Libris, and most lessons lean on at least one of them:
+
+\begin{itemize}
+  \item \textbf{No panics in real code.} No `unwrap()` or `expect()` outside tests. Every failure is
+    a `Result` and travels up with `?`.
+  \item \textbf{Private fields, public getters.} A value can only change through a method that
+    checks the rules.
+  \item \textbf{Exhaustive matches.} No `_ =>` catch-all on our own enums, so adding a variant makes
+    the compiler list every place that must handle it.
+  \item \textbf{Checks on every commit.} `cargo fmt`, `cargo clippy -D warnings` and `cargo test`
+    run as pre-commit hooks, and again in CI on every pull request.
+\end{itemize}
+
+\section*{The chapters}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X l@{}}
+\toprule
+\textbf{Chapter} & \textbf{Lessons} & \textbf{Result} & \textbf{Release}\\
+\midrule
+1 Foundations & 1--13 & Domain, errors, repositories, service, CLI, JSON files & v1.0.0\\
+2 HTTP API & 14--19 & \texttt{libris serve} with a JSON API & v1.1.0\\
+3 Web UI & 20--26 & React + TypeScript front end in the same binary & v1.2.0\\
+4 MCP & 27--30 & AI agents use the library through tools & v1.3.0\\
+5 Safer data & 31--34 & Transactions, SQLite, several processes at once & v1.4.0\\
+6 Accounts & 35--37 & Librarian accounts, hashed passwords, sessions & (v2.0.0)\\
+\bottomrule
+\end{tabularx}
+\end{center}

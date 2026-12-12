@@ -1,0 +1,214 @@
+% Libris: a guided build in Rust
+% Build: pdflatex libris-guide.tex (run twice, for the table of contents)
+
+\documentclass[11pt,a4paper,openany]{book}
+
+% ---------------------------------------------------------------- fonts
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{charter}
+\usepackage[scaled=0.90]{helvet}
+\renewcommand{\ttdefault}{lmtt}
+\usepackage{textcomp}
+\usepackage{microtype}
+
+% ---------------------------------------------------------------- page
+\usepackage[a4paper,top=26mm,bottom=28mm,inner=28mm,outer=24mm,headsep=10mm]{geometry}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{csquotes}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage[most]{tcolorbox}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\usepackage[hidelinks,bookmarksnumbered]{hyperref}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\linespread{1.06}
+\setlist{itemsep=0.25em,topsep=0.3em,parsep=0.1em}
+\renewcommand{\arraystretch}{1.25}
+
+% ---------------------------------------------------------------- colours
+% The same indigo the Libris web UI uses for its accent.
+\definecolor{accent}{HTML}{4F46E5}
+\definecolor{accentdark}{HTML}{3730A3}
+\definecolor{accentsoft}{HTML}{EEF2FF}
+\definecolor{ink}{HTML}{18181B}
+\definecolor{muted}{HTML}{52525B}
+\definecolor{rule}{HTML}{E4E4E7}
+\definecolor{codebg}{HTML}{F8F8FA}
+\definecolor{warn}{HTML}{B45309}
+\definecolor{warnsoft}{HTML}{FFFBEB}
+\definecolor{good}{HTML}{047857}
+\definecolor{goodsoft}{HTML}{ECFDF5}
+\definecolor{cmp}{HTML}{475569}
+\definecolor{cmpsoft}{HTML}{F1F5F9}
+\color{ink}
+
+% ---------------------------------------------------------------- headings
+\titleformat{\part}[display]
+  {\centering\sffamily\color{accent}}
+  {\large\MakeUppercase{Part} \thepart}{1em}
+  {\color{ink}\Huge\bfseries}
+\titleformat{\chapter}[display]
+  {\sffamily\color{ink}}
+  {\color{accent}\large\bfseries\MakeUppercase{Chapter} \thechapter}{0.4em}
+  {\Huge\bfseries}[\vspace{0.4em}{\color{rule}\titlerule[0.8pt]}]
+\titlespacing*{\chapter}{0pt}{0pt}{2.2em}
+\titleformat{\section}
+  {\sffamily\Large\bfseries\color{ink}}{\color{accent}\thesection}{0.8em}{}
+\titlespacing*{\section}{0pt}{2.2em}{0.8em}
+\titleformat{\subsection}
+  {\sffamily\large\bfseries\color{ink}}{}{0em}{}
+\titlespacing*{\subsection}{0pt}{1.4em}{0.4em}
+\titleformat{\subsubsection}
+  {\sffamily\normalsize\bfseries\color{accentdark}}{}{0em}{}
+\setcounter{secnumdepth}{1}
+\setcounter{tocdepth}{1}
+
+% ---------------------------------------------------------------- headers
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[LE]{\small\sffamily\color{muted}\leftmark}
+\fancyhead[RO]{\small\sffamily\color{muted}\rightmark}
+\fancyfoot[C]{\small\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{{\color{rule}\hrule width\headwidth height\headrulewidth}}
+\renewcommand{\chaptermark}[1]{\markboth{#1}{}}
+\renewcommand{\sectionmark}[1]{\markright{#1}}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\small\sffamily\color{muted}\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+% ---------------------------------------------------------------- code
+\lstdefinelanguage{Rust}{
+  morekeywords={as,async,await,break,const,continue,crate,dyn,else,enum,extern,false,fn,for,
+    if,impl,in,let,loop,match,mod,move,mut,pub,ref,return,self,Self,static,struct,super,trait,
+    true,type,unsafe,use,where,while},
+  morekeywords=[2]{Option,Result,Some,None,Ok,Err,String,Vec,Box,Arc,Mutex,HashMap,u8,u16,u32,
+    u64,i64,usize,bool,str},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+}
+\lstdefinelanguage{TypeScript}{
+  morekeywords={async,await,break,case,catch,class,const,constructor,continue,default,else,export,
+    extends,false,finally,for,function,if,import,in,instanceof,interface,let,new,null,readonly,
+    return,switch,this,throw,true,try,type,typeof,undefined,var,while,from,as,unknown},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+  morestring=[b]`,
+}
+\lstdefinestyle{base}{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{accentdark}\bfseries,
+  keywordstyle=[2]\color{good},
+  commentstyle=\color{muted}\itshape,
+  stringstyle=\color{warn},
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  upquote=true,
+  breaklines=true,
+  breakatwhitespace=true,
+  tabsize=4,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{rule},
+  framesep=6pt,
+  xleftmargin=7pt,
+  xrightmargin=7pt,
+  aboveskip=0.9em,
+  belowskip=0.7em,
+  literate={->}{{$\rightarrow$}}2 {=>}{{$\Rightarrow$}}2,
+}
+\lstdefinestyle{plain}{style=base,literate=}
+\lstset{style=base,language=Rust}
+\lstdefinestyle{inline}{basicstyle=\ttfamily\small\color{accentdark},columns=fullflexible,
+  keepspaces=true,upquote=true,literate=,keywordstyle=,keywordstyle=[2]{},stringstyle=,
+  commentstyle=}
+
+% ---------------------------------------------------------------- boxes
+\tcbset{
+  libris/.style={enhanced,breakable,boxrule=0pt,arc=2pt,left=10pt,right=10pt,top=6pt,bottom=6pt,
+    fonttitle=\sffamily\bfseries\small,coltitle=ink,attach title to upper={\par\smallskip},
+    before skip=0.9em,after skip=0.9em},
+}
+\newtcolorbox{why}{libris,colback=accentsoft,borderline west={3pt}{0pt}{accent},
+  title={Why}}
+\newtcolorbox{without}{libris,colback=warnsoft,borderline west={3pt}{0pt}{warn},
+  title={Without it}}
+\newtcolorbox{compare}[1][In Python and C++]{libris,colback=cmpsoft,borderline west={3pt}{0pt}{cmp},
+  title={#1}}
+\newtcolorbox{exercise}{libris,colback=goodsoft,borderline west={3pt}{0pt}{good},
+  title={Exercise}}
+\newtcolorbox{note}[1][Note]{libris,colback=codebg,borderline west={3pt}{0pt}{muted},
+  title={#1}}
+
+% One header block per lesson: number, title, concepts, commit.
+\newcommand{\lesson}[4]{%
+  \section{#2}
+  \begin{tcolorbox}[enhanced,boxrule=0.4pt,colframe=rule,colback=white,arc=2pt,
+    left=8pt,right=8pt,top=5pt,bottom=5pt,before skip=0.2em,after skip=1em]
+  \small\sffamily
+  \begin{tabularx}{\linewidth}{@{}>{\color{muted}}l X@{}}
+  Lesson & #1\\
+  Concepts & #3\\
+  Commit & \texttt{#4}\\
+  \end{tabularx}
+  \end{tcolorbox}}
+
+\newcommand{\term}[1]{\textbf{#1}}
+
+% ================================================================ document
+\begin{document}
+% `code` in running text, like Markdown. Turned on here, not in the preamble:
+% packages that start up at \begin{document} read the backtick themselves.
+\lstMakeShortInline[style=inline]`
+
+\frontmatter
+\begin{titlepage}
+  \thispagestyle{empty}
+  \vspace*{30mm}
+  {\sffamily\color{accent}\large\bfseries A GUIDED BUILD IN RUST\par}
+  \vspace{6mm}
+  {\sffamily\fontsize{48}{52}\selectfont\bfseries Libris\par}
+  \vspace{4mm}
+  {\sffamily\LARGE\color{muted} From a single struct to a web app, an AI tool\\ and a shared database\par}
+  \vspace{14mm}
+  {\color{accent}\rule{40mm}{2pt}}
+  \vspace{10mm}
+
+  {\large Thirty-seven lessons, each with what was built, why it was built that way, and what goes wrong without it.\par}
+  \vfill
+  {\sffamily\color{muted}
+  Kala (\texttt{Kalana2})\\[1mm]
+  Libris v1.4 and Phase 5 in progress\\[1mm]
+  \today\par}
+\end{titlepage}
+
+\tableofcontents
+
+\input{chapters/00-preface}
+
+\mainmatter
+\input{chapters/01-foundations}
+\input{chapters/02-http-api}
+\input{chapters/03-web-ui}
+\input{chapters/04-mcp}
+\input{chapters/05-sqlite}
+\input{chapters/06-accounts}
+
+\appendix
+\input{chapters/07-appendix}
+
+\end{document}

@@ -1,0 +1,1253 @@
+\chapter{Accounts and sign-in}
+
+Until now, `libris serve` listened only on `127.0.0.1` and asked nobody for a password. That is
+fine on your own laptop: anyone who can reach the port is already sitting at the machine. It stops
+being fine the moment the server is on the internet. Then anyone who finds the address could lend,
+remove and mark books lost. Before deployment, the server must know \emph{who} is asking. This
+chapter takes the first two steps: accounts with safely stored passwords (Lesson 35), then signing
+in with a session cookie, which the HTTP API now requires (Lesson 36).
+
+% ============================================================================
+\lesson{35}{Librarian accounts}{migration 2, Argon2id hashing, salts, timing, the user CLI}{feat(auth): add librarian accounts with Argon2id password hashing}
+
+\subsection{Username: identity rules in one type}
+
+\begin{lstlisting}
+/// A librarian's sign-in name: 3 to 32 of `a-z`, `0-9`, `.`, `_` and `-`,
+/// starting with a letter. Stored in lowercase, so `Alice` and `alice` are
+/// the same person and cannot be registered twice.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Username(String);
+
+impl Username {
+    pub fn new(name: &str) -> Result<Self, LibrisError> {
+        let name = name.trim().to_lowercase();
+        // ... length 3..=32, starts with a letter, allowed characters only
+        Ok(Self(name))
+    }
+}
+\end{lstlisting}
+
+The username is the user's identity: their key in storage. Like `BookId` in Lesson 2, it is a
+newtype, and its field is private, so `Username::new` is the \emph{only} way to make one. Any
+function that takes a `&Username` knows the rules were checked.
+
+\begin{why}
+Lowercasing on creation makes \enquote{Alice} and \enquote{alice} one account. Without it, two
+people could register near-identical names, and signing in would depend on the exact capitals
+someone typed.
+\end{why}
+
+\begin{compare}
+In Python you would validate in `__init__` and hope nobody builds the object another way (for
+example with `object.__new__`). In Rust the private field makes that impossible.
+\end{compare}
+
+\subsection{User: a Debug that hides the hash}
+
+\begin{lstlisting}
+/// Written by hand instead of derived, so the hash never ends up in a log
+/// line or an error message by accident (`{:?}` is easy to print).
+impl fmt::Debug for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("password_hash", &"<redacted>")
+            .finish()
+    }
+}
+\end{lstlisting}
+
+`#[derive(Debug)]` prints every field, and `{:?}` ends up in logs, panic messages and error
+reports without anyone deciding it should. A hash is not the password, but a leaked hash can be
+attacked offline (see below). Writing `Debug` by hand makes \enquote{never log it} the default
+instead of something to remember. The test `debug_output_hides_the_password_hash` checks it.
+
+\subsection{Never store passwords: store a hash}
+
+A \term{hash} is a one-way fingerprint: the same input always gives the same output, but the
+output cannot be turned back into the input. At sign-in, Libris hashes what the person typed and
+compares. The table shows what each way of storing passwords means if the database leaks:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Stored as} & \textbf{If the database leaks}\\
+\midrule
+Plain text & Every password is exposed at once, including on every other site where people
+reused it.\\
+Encrypted & The key lives on the same server and usually leaks too. Then it is plain text.\\
+Fast hash (SHA-256) & A GPU tries about ten billion guesses a second. Most real passwords fall
+within minutes.\\
+Argon2id (slow, salted) & Each guess costs about 19 MB of memory and real time. Guessing becomes
+thousands of times more expensive.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{Slow on purpose}
+For you, one sign-in costs a few tens of milliseconds, which nobody notices. For an attacker
+trying billions of guesses, the same cost is fatal. Argon2id also needs a lot of \emph{memory} per
+guess, which defeats GPUs: they have thousands of cores but little memory each. Argon2id won the
+2015 Password Hashing Competition and is OWASP's first recommendation.
+
+\begin{lstlisting}
+fn hash(password: &str) -> Result<String, LibrisError> {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|e| LibrisError::Storage(format!("could not hash the password: {e}")))
+}
+\end{lstlisting}
+
+\subsubsection{The salt}
+`hash_password` mixes 16 random bytes (the \term{salt}) into every hash, so the same password hashes
+differently each time. The test `the_same_password_hashes_differently_every_time` checks it.
+
+\begin{without}
+Without a salt, two users with the password \texttt{Summer2026!} get the same hash: cracking one
+cracks both. Worse, attackers can use \term{rainbow tables}, precomputed hashes of millions of
+common passwords, and look a hash up instead of guessing. With a salt, every hash must be attacked
+separately, from scratch.
+\end{without}
+
+\subsubsection{The PHC string}
+Everything needed to check a password later fits in one text column:
+
+\begin{lstlisting}[style=plain,language={}]
+$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>
+ algorithm version  memory (KiB), passes, threads
+\end{lstlisting}
+
+Because the settings travel with each hash, they can be raised in a later version, and old hashes
+still verify with their own stored settings.
+
+\subsection{authenticate: three leaks it avoids}
+
+\begin{lstlisting}
+pub fn authenticate(&self, name: &str, password: &str) -> Result<User, LibrisError> {
+    let found = Username::new(name)
+        .ok()
+        .and_then(|name| self.users.get_user(&name).ok());
+    match found {
+        Some(user) if verify(password, user.password_hash()) => Ok(user),
+        Some(_) => Err(LibrisError::InvalidCredentials),
+        None => {
+            // Hash anyway, so "no such user" takes as long as "wrong
+            // password". Otherwise the response time alone would tell
+            // an attacker which usernames exist.
+            if let Some(dummy) = DUMMY_HASH.as_deref() {
+                verify(password, dummy);
+            }
+            Err(LibrisError::InvalidCredentials)
+        }
+    }
+}
+\end{lstlisting}
+
+\begin{enumerate}
+  \item \textbf{One vague error.} A wrong password and an unknown name both give the same
+    error, `InvalidCredentials`: \enquote{wrong username or password}. If the messages differed, anyone
+    could test which usernames exist, then attack only those.
+  \item \textbf{The same timing.} With identical messages, \enquote{unknown user} would still answer
+    in a fraction of a millisecond (nothing to hash) and \enquote{wrong password} in tens of
+    milliseconds. That difference is measurable over a network. So an unknown name is checked
+    against a dummy hash anyway. `DUMMY_HASH` is a `LazyLock`: computed once, on first use.
+  \item \textbf{Constant-time comparison.} A naive `==` stops at the first byte that differs, so
+    its speed leaks how much of a value matched. argon2's `verify_password` compares every byte
+    regardless.
+\end{enumerate}
+
+\begin{compare}
+`LazyLock` is a Python module-level value created on first access, or a C++ function-local
+`static` (which C++11 also initialises once, thread-safely).
+\end{compare}
+
+\subsection{The password policy: length only}
+
+\begin{lstlisting}
+/// Shortest password accepted, in characters. Length is what makes a
+/// password hard to guess, so it is the only rule.
+pub const MIN_PASSWORD_LEN: usize = 12;
+
+/// Longest password accepted. Hashing is deliberately slow, so without a
+/// limit a megabyte-long "password" would be a cheap way to load the server.
+pub const MAX_PASSWORD_LEN: usize = 256;
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{No composition rules.} Current NIST guidance (SP 800-63B) drops rules like
+    \enquote{one digit and one symbol}: they mostly produce \texttt{Password1!}.
+    \texttt{correct horse battery staple} is far harder to guess.
+  \item \textbf{A maximum too.} Each hash is expensive on purpose, so an unlimited length would
+    be a cheap way to tie up the server.
+  \item \textbf{Characters, not bytes.} `chars().count()` counts twelve emoji as twelve, though they
+    are 48 bytes. The test `password_length_is_enforced` covers it.
+\end{itemize}
+
+\subsection{Storage: migration step 2}
+
+\begin{lstlisting}[style=plain,language=SQL]
+-- 2: librarian accounts. Only a hash of each password is stored, never
+-- the password; the check keeps a plain password from slipping in.
+CREATE TABLE users (
+    name          TEXT NOT NULL PRIMARY KEY,
+    password_hash TEXT NOT NULL CHECK (password_hash LIKE '$argon2%')
+) STRICT;
+\end{lstlisting}
+
+This is the first real use of Lesson 33's migrations. Step 1 was not edited; step 2 was
+appended. A v1.4 database, at version 1, runs step 2 the next time it is opened and keeps every
+book. `a_version_1_database_is_upgraded_and_keeps_its_data` simulates exactly that, and
+`a_plain_password_cannot_be_stored` shows the `CHECK` refusing a plain password if a future bug
+ever tried to store one.
+
+\subsubsection{UserRepository is not part of Store}
+
+\begin{lstlisting}
+/// Storage for librarian accounts.
+///
+/// Not part of `Store`: accounts are not library data. Import and export
+/// copy the library only, and a JSON directory has no accounts at all, so
+/// only the stores that can hold accounts implement this.
+pub trait UserRepository {
+    fn add_user(&mut self, user: User) -> Result<(), LibrisError>;
+    fn get_user(&self, name: &Username) -> Result<User, LibrisError>;
+    fn remove_user(&mut self, name: &Username) -> Result<User, LibrisError>;
+    fn list_users(&self) -> Result<Vec<User>, LibrisError>;
+}
+\end{lstlisting}
+
+\begin{why}
+Interface Segregation again. Adding users to `Store` would force `JsonStore` to implement them
+with a fake or empty version just to satisfy the trait. Instead, `InMemoryStore` and `SqliteStore`
+implement it, and a second, smaller contract suite (four rules, two stores) keeps them agreeing,
+as the store contract of Lesson 33 does for the library.
+\end{why}
+
+\subsection{The command line: never a password in argv}
+
+\begin{lstlisting}[style=plain,language={}]
+libris user add alice                       # asks twice, typing hidden
+printf '%s\n' "$PW" | libris user add bob --password-stdin   # for scripts
+libris user list
+libris user remove alice
+\end{lstlisting}
+
+\begin{lstlisting}
+fn password_from_terminal() -> Result<String, Box<dyn Error>> {
+    let password = rpassword::prompt_password("Password: ")?;
+    let again = rpassword::prompt_password("Password again: ")?;
+    if password != again {
+        return Err("the passwords do not match".into());
+    }
+    Ok(password)
+}
+\end{lstlisting}
+
+There is deliberately no `--password` option, and a test asserts the parser rejects one.
+
+\begin{without}
+A password given as a command-line argument lands in your shell history (`~/.zsh_history`), in the
+process list (`ps aux` shows every user's command lines), and often in CI logs. A hidden prompt or
+standard input leaves no trace. Docker does the same with `docker login --password-stdin`.
+\end{without}
+
+The test `the_password_is_nowhere_in_the_data_directory` creates an account through the real
+binary, then scans every byte of every file Libris left behind (the database and any WAL files)
+for the password. It is not there.
+
+\subsection{One build tweak}
+
+\begin{lstlisting}[style=plain,language={}]
+# Argon2 is slow on purpose, and without optimisation (the default for
+# `cargo build` and `cargo test`) it is many times slower still. Optimise just
+# the hashing crates, so tests and debug builds stay quick.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+\end{lstlisting}
+
+Only the hashing crates are optimised, so the account tests run in about a third of a second
+while the rest of the debug build stays fast to compile.
+
+\begin{exercise}
+\begin{enumerate}
+  \item Run \texttt{sqlite3 data/libris.db "SELECT * FROM users"} and name each
+    \texttt{\$}-separated part of your PHC string: algorithm, version, parameters, salt, hash.
+  \item In `authenticate`, temporarily delete the dummy-hash `verify` call. Write a small test
+    that times twenty calls of `authenticate("mallory", ...)` against twenty with a wrong password
+    for an existing user, and print both averages. You will see the timing leak with your own
+    eyes. Then put the line back.
+\end{enumerate}
+\end{exercise}
+
+% ============================================================================
+\lesson{36}{Sessions and the login API}{cookies, HttpOnly/Secure/SameSite, hashed session tokens, axum middleware, route\_layer}{feat(auth): add sessions and the login API}
+
+Lesson 35 can check a password. But HTTP is \term{stateless}: every request arrives on its own,
+and the server remembers nothing between them. Sending the password with every request would mean
+storing it in the browser and running a slow Argon2 check on every click. Instead, the browser
+signs in \emph{once}, receives a \term{session token}, and shows that token with every request
+after. This lesson adds the token, where it is kept, how the browser carries it, and the guard
+that turns every library route away without it.
+
+\subsection{The flow}
+
+\begin{lstlisting}[style=plain,language={}]
+POST /api/login {"username":"kala","password":"..."}
+  <- 200 {"username":"kala"}
+     Set-Cookie: libris_session=<64 hex>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
+GET /api/books          Cookie: libris_session=<64 hex>   <- 200 [...]
+GET /api/books          (no cookie)                       <- 401 {"error":"unauthenticated"}
+POST /api/logout        Cookie: libris_session=<64 hex>   <- 204, cookie cleared, session deleted
+\end{lstlisting}
+
+\subsection{The token: random, and stored only as a hash}
+
+A session token is 32 bytes from the operating system's secure random source, written as 64 hex
+characters:
+
+\begin{lstlisting}
+/// Random bytes in a session token: 256 bits, far beyond guessing.
+const TOKEN_BYTES: usize = 32;
+
+fn new_token() -> Result<String, LibrisError> {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| LibrisError::Storage(format!("no secure randomness available: {e}")))?;
+    Ok(to_hex(&bytes))
+}
+
+/// SHA-256 of the token, as hex. A fast hash is enough here, unlike for
+/// passwords: a token is 256 random bits, so there is nothing to guess, and
+/// a slow hash would make every request slow.
+fn token_hash(token: &str) -> String {
+    to_hex(&Sha256::digest(token.as_bytes()))
+}
+\end{lstlisting}
+
+The database never sees the token itself, only `token_hash(token)`. The browser sends the token;
+the server hashes it and looks the hash up.
+
+\begin{why}
+A token is as good as a password while it lives. If the database kept tokens, anyone who got a
+copy of `libris.db` (a backup, a stolen laptop, a leaked volume snapshot) could sign in as every
+librarian with an open session. With only hashes stored, the copy is useless: you cannot turn a
+SHA-256 hash back into the token.
+\end{why}
+
+\begin{note}[Why a fast hash is right here and wrong for passwords]
+Lesson 35 used deliberately slow Argon2 because passwords are \emph{guessable}: people pick from a
+small set, and an attacker with the hash tries the likely ones. A session token is 256 random bits:
+there are $2^{256}$ possibilities and no likely ones, so even a billion guesses a second would not
+find one before the sun burns out. Slowness buys nothing, and it would cost about 30 ms on
+\emph{every} request, because every request checks its session. So: slow hash for low-entropy
+secrets people choose, fast hash for high-entropy secrets machines generate.
+\end{note}
+
+\subsection{Storage: migration 3 and a SessionRepository}
+
+The migration system from Lesson 33 gets its third step, appended, never edited into the old ones:
+
+\begin{lstlisting}[style=plain,language={}]
+// 3: sign-in sessions. The token itself lives only in the browser's
+// cookie; this table keeps its SHA-256 hash (64 hex characters).
+CREATE TABLE sessions (
+    token_hash TEXT    NOT NULL PRIMARY KEY CHECK (length(token_hash) = 64),
+    user_name  TEXT    NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX sessions_by_user ON sessions (user_name);
+\end{lstlisting}
+
+The `CHECK` is the same kind of guard rail as Lesson 35's \texttt{LIKE '\$argon2\%'}: if a future bug
+tried to store a raw token or anything else, the database refuses it. The index makes \enquote{sign
+this user out everywhere} fast.
+
+A new trait, `SessionRepository`, sits beside `UserRepository` (and, like it, outside `Store`):
+
+\begin{lstlisting}
+pub trait SessionRepository {
+    fn add_session(&mut self, session: Session) -> Result<(), LibrisError>;
+    /// `None` if no session has this token hash.
+    fn get_session(&self, token_hash: &str) -> Result<Option<Session>, LibrisError>;
+    /// Ends one session. Ending a session that does not exist is not an
+    /// error: signing out twice is fine.
+    fn remove_session(&mut self, token_hash: &str) -> Result<(), LibrisError>;
+    fn remove_sessions_of(&mut self, user: &Username) -> Result<(), LibrisError>;
+    fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError>;
+}
+\end{lstlisting}
+
+`InMemoryStore` and `SqliteStore` both implement it, and two new contract tests run against both,
+so the two stores agree on details such as \enquote{removing twice is fine} and \enquote{expired at
+exactly \texttt{expires\_at}}.
+
+\subsection{The use cases: login, session\_user, logout}
+
+`AccountService` now requires both traits, `U: UserRepository + SessionRepository`, and gains three
+methods. The clock is a parameter (`now`, Unix seconds), just as `today` was for overdue loans, so
+tests can jump twelve hours ahead without waiting:
+
+\begin{lstlisting}
+pub const SESSION_LIFETIME_SECS: i64 = 12 * 60 * 60;
+
+pub fn login(&mut self, name: &str, password: &str, now: i64)
+    -> Result<(String, User), LibrisError> {
+    let user = self.authenticate(name, password)?;
+    // A convenient moment to forget sessions nobody can use any more.
+    self.users.remove_expired_sessions(now)?;
+    let token = new_token()?;
+    let expires_at = now.saturating_add(SESSION_LIFETIME_SECS);
+    self.users
+        .add_session(Session::new(token_hash(&token), user.name().clone(), expires_at))?;
+    Ok((token, user))
+}
+
+pub fn session_user(&mut self, token: &str, now: i64) -> Result<Username, LibrisError> {
+    let hash = token_hash(token);
+    match self.users.get_session(&hash)? {
+        Some(session) if !session.is_expired(now) => Ok(session.user().clone()),
+        Some(_) => {
+            self.users.remove_session(&hash)?;
+            Err(LibrisError::Unauthenticated)
+        }
+        None => Err(LibrisError::Unauthenticated),
+    }
+}
+
+pub fn logout(&mut self, token: &str) -> Result<(), LibrisError> {
+    self.users.remove_session(&token_hash(token))
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item `login` returns the token: the only moment it exists outside the browser.
+  \item Each sign-in gets a new token, and several can be valid at once (laptop and phone).
+  \item An unknown token and an expired token both give the new error `Unauthenticated`
+    (HTTP 401, code \texttt{unauthenticated}); an expired session is deleted on the spot.
+  \item Twelve hours is a working day: a session forgotten on a shared computer closes by itself.
+\end{itemize}
+
+`remove_user` now signs the user out everywhere, and the order of its two writes is chosen on
+purpose:
+
+\begin{lstlisting}
+/// Deletes an account and signs it out everywhere. The sessions go
+/// first: if deleting the user then fails, the worst case is a user who
+/// must sign in again, never a session that outlives its account.
+pub fn remove_user(&mut self, name: &str) -> Result<User, LibrisError> {
+    let name = Username::new(name)?;
+    self.users.get_user(&name)?;
+    self.users.remove_sessions_of(&name)?;
+    self.users.remove_user(&name)
+}
+\end{lstlisting}
+
+\begin{note}[A fix to Lesson 35, by Lesson 33's rule]
+`authenticate` used to turn \emph{every} failed lookup into \enquote{wrong username or password},
+including a storage failure. That is the mistake Lesson 33 warned about: an error must never become
+a plausible wrong answer. Now only `UserNotFound` counts as \enquote{no such user}; any other error
+is returned as itself, so a broken database shows up as a 500, not as librarians mysteriously
+mistyping their passwords.
+\end{note}
+
+\subsection{The cookie and the attack each attribute blocks}
+
+The token travels in a \term{cookie}: a small value the server sets with a `Set-Cookie` header and
+the browser sends back on every request to the same site, automatically.
+
+\begin{lstlisting}
+fn session_cookie(token: &str, max_age: i64) -> Result<HeaderValue, ApiError> {
+    let cookie =
+        format!("{COOKIE}={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={max_age}");
+    HeaderValue::try_from(cookie)
+        .map_err(|e| ApiError::from(LibrisError::Storage(format!("bad cookie: {e}"))))
+}
+\end{lstlisting}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\ttfamily}l X X@{}}
+\toprule
+\textrm{\textbf{Attribute}} & \textbf{What it does} & \textbf{Attack it blocks}\\
+\midrule
+HttpOnly & Page JavaScript cannot read the cookie & XSS: a script injected into the page
+  cannot steal the session and send it away\\
+Secure & Sent only over HTTPS (browsers treat \texttt{localhost} as secure, so it works while
+  developing) & Sniffing: on public Wi-Fi, a plain HTTP request would show the token to anyone
+  listening\\
+SameSite=Strict & Not sent with requests started by another site & CSRF: a page on another site
+  cannot make your browser lend or delete books with your session\\
+Path=/ & Sent to the whole app & (scope, not an attack)\\
+Max-Age & The browser drops it after 12 hours & A stale cookie lingering on a shared machine\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{note}[A second wall against CSRF]
+The write endpoints only accept bodies sent with `content-type: application/json` (Lesson 17's
+`AppJson`). An HTML form on another site can only send form encodings, and a script on another
+site that tries to send JSON triggers a CORS preflight, which Libris refuses for unknown origins
+(Lesson 19). So even a browser that ignored `SameSite` would not get a cross-site write through.
+\end{note}
+
+Reading the cookie back means splitting the `Cookie` header, which can hold several cookies:
+
+\begin{lstlisting}
+/// The header looks like `Cookie: theme=dark; libris_session=3f9a...`.
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, token)| token.to_string())
+}
+\end{lstlisting}
+
+The comparison is on the whole name, so a cookie called \texttt{libris\_session\_old} is not
+mistaken for ours (a unit test checks exactly that).
+
+\begin{compare}[In Python and C++]
+Flask and Django do the same with their session cookies, and Django's defaults include
+`HttpOnly` and `SameSite=Lax`. Flask's default session, though, stores the data \emph{in} the
+cookie, signed but readable, and cannot be revoked on the server. Libris uses the server-side
+model (like Django's database sessions): the cookie is only a random key, and deleting the row ends
+the session at once. In C++ there is no standard web stack; frameworks such as Drogon or Crow
+leave these flags to you, which is why it pays to know what each one is for.
+\end{compare}
+
+\subsection{The guard: one middleware in front of the library}
+
+The router now has two parts. The public part is open to everyone; the library part is wrapped in
+a middleware:
+
+\begin{lstlisting}
+// Open to everyone: whether the server is up, and how to sign in.
+let public = Router::new()
+    .route("/health", get(handlers::health))
+    .route("/login", post(auth::login::<A>))
+    .route("/logout", post(auth::logout::<A>))
+    .route("/me", get(auth::me::<A>))
+    .with_state(auth_state.clone());
+
+// The library: every route behind `require_session`. `route_layer`
+// wraps only these routes, so an unknown URL is still a 404, not a 401.
+let library = Router::new()
+    .route("/books", get(handlers::list_books::<S>).post(handlers::add_book::<S>))
+    // ... every other library route
+    .route_layer(middleware::from_fn_with_state(auth_state, auth::require_session::<A>))
+    .with_state(state);
+
+let api = public.merge(library).fallback(handlers::route_not_found);
+\end{lstlisting}
+
+\begin{lstlisting}
+/// Middleware in front of every library route: no valid session, no access.
+/// The request never reaches the handler, so no handler can forget to check.
+pub async fn require_session<A>(
+    State(auth): State<AuthState<A>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError>
+where
+    A: UserRepository + SessionRepository + Send + 'static,
+{
+    signed_in_user(&auth, request.headers())?;
+    Ok(next.run(request).await)
+}
+\end{lstlisting}
+
+\begin{why}
+A check inside each handler works until someone adds handler number fourteen and forgets it. A
+middleware on the whole group makes \enquote{signed in} the default: a new library route is
+protected the moment it is added to that router. `route_layer` (rather than `layer`) applies the
+guard only to routes that matched, so a typo in a URL still answers 404 \texttt{route\_not\_found}
+instead of a misleading 401.
+\end{why}
+
+Why are those four routes public? `health` must answer monitoring tools that hold no session;
+`login` cannot require being logged in; `logout` is harmless without a session (it still clears
+the cookie); `me` is how the web UI asks \enquote{am I signed in?} and expects a 401 when not.
+The built web UI itself (the static files) is public too: the browser must be able to load the
+sign-in page.
+
+The handlers themselves did not change at all: the library code still knows nothing about
+sessions. That is the layered architecture paying off again.
+
+\subsection{Signing out really signs out}
+
+`POST /api/logout` deletes the session row and answers with a cookie whose `Max-Age=0`, which tells
+the browser to drop it. The server side matters most: if a copy of the cookie survived somewhere
+(another tab, a proxy log, an attacker), it stops working immediately, because the hash it maps to
+is gone. A cookie that only \enquote{expires} in the browser would keep working for anyone holding
+a copy.
+
+\subsection{How it is tested}
+
+Sessions are tested at four levels, from the smallest piece to the real server. Each level catches
+mistakes the others cannot.
+
+\subsubsection{1. Unit tests of the service, with a fixed clock}
+`login`, `session_user` and `logout` take `now` as a parameter, so the tests never read the real
+clock. They pick a fixed moment and move it by hand:
+
+\begin{lstlisting}
+const NOW: i64 = 1_800_000_000;
+
+#[test]
+fn a_session_expires_and_is_then_forgotten() {
+    let mut s = service();
+    let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+    let end = NOW + SESSION_LIFETIME_SECS;
+    assert!(s.session_user(&token, end - 1).is_ok());
+    assert_eq!(
+        s.session_user(&token, end),
+        Err(LibrisError::Unauthenticated)
+    );
+    assert!(s.users.sessions_is_empty());
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the exact boundary (valid one second before, invalid at the second of
+expiry) and that an expired session is deleted, not just refused. With the real clock this test
+would need to wait twelve hours, or would pass or fail depending on when it ran.
+
+The same fixture checks the security promise directly, by looking inside the store:
+
+\begin{lstlisting}
+#[test]
+fn only_the_hash_of_the_token_is_stored() {
+    let mut s = service();
+    let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+    assert!(s.users.get_session(&token).unwrap().is_none());
+    let stored = s.users.get_session(&token_hash(&token)).unwrap().unwrap();
+    assert_ne!(stored.token_hash(), token);
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the raw token is not a key in storage; only its hash is. Other service
+tests prove that a wrong password starts no session, that every sign-in gets a new token, that
+signing out twice is fine, that unknown tokens are refused, and that removing a user kills their
+sessions.
+
+\subsubsection{2. Contract tests, run against both stores}
+The session rules for storage are written once, as generic functions. Lesson 35's contract
+macro then runs each one against both stores, the in-memory one and SQLite:
+
+\begin{lstlisting}
+fn sessions_can_be_removed_per_user_and_when_expired<U: SessionRepository>(mut sessions: U) {
+    sessions.add_session(session('a', "alice", 100)).unwrap();
+    sessions.add_session(session('b', "alice", 300)).unwrap();
+    sessions.add_session(session('c', "carol", 300)).unwrap();
+    sessions.add_session(session('d', "carol", 200)).unwrap();
+
+    sessions.remove_expired_sessions(200).unwrap(); // a (100) and d (200) are expired
+    assert_eq!(sessions.get_session(&"a".repeat(64)).unwrap(), None);
+    assert_eq!(sessions.get_session(&"d".repeat(64)).unwrap(), None);
+
+    sessions.remove_sessions_of(&name("alice")).unwrap();
+    assert_eq!(sessions.get_session(&"b".repeat(64)).unwrap(), None);
+    assert!(sessions.get_session(&"c".repeat(64)).unwrap().is_some());
+}
+
+mod users {
+    use super::*;
+    user_contract_tests!(in_memory, crate::repository::in_memory::InMemoryStore::new());
+    user_contract_tests!(sqlite, crate::repository::sqlite::SqliteStore::open_in_memory().unwrap());
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the SQL (\texttt{expires\_at <= ?1}) and the in-memory `retain` agree on
+the edge case \enquote{expired at exactly 200}, and \enquote{remove per user} leaves other users
+alone. The service tests use the in-memory store; the contract tests are what make those results
+valid for SQLite too (Liskov, made executable, as in Lesson 33).
+
+\subsubsection{3. Unit tests of the cookie code}
+The cookie helpers are plain functions, so they are tested without any server:
+
+\begin{lstlisting}
+#[test]
+fn the_session_token_is_found_among_other_cookies() {
+    let found = session_token(&headers("theme=dark; libris_session=abc123; lang=en"));
+    assert_eq!(found.as_deref(), Some("abc123"));
+    assert_eq!(session_token(&headers("theme=dark")), None);
+    // A cookie whose name only starts the same is not ours.
+    assert_eq!(session_token(&headers("libris_session_old=x")), None);
+    assert_eq!(session_token(&HeaderMap::new()), None);
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the parser finds our cookie among others, ignores look-alike names, and
+handles a missing header. A sibling test asserts that the `Set-Cookie` value contains every
+protective attribute, so removing `HttpOnly` by accident fails a test instead of silently opening
+a hole.
+
+\subsubsection{4. HTTP tests through the whole router, without a network}
+The web tests build the real router and send requests through tower's `oneshot`, which calls the
+router like a function: no port, no socket, but every layer runs (CORS, the session middleware,
+extractors, error mapping). All forty existing web tests suddenly needed a session; instead of
+editing each one, the fixture signs a librarian in once:
+
+\begin{lstlisting}
+/// A router plus the cookie of a librarian who is already signed in.
+struct TestApp {
+    router: Router,
+    cookie: String,
+}
+
+fn test_app(service: LibraryService<InMemoryStore>, web_dir: Option<&Path>) -> TestApp {
+    let mut accounts = AccountService::new(InMemoryStore::new());
+    accounts.add_user("librarian", PASSWORD).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let (token, _) = accounts.login("librarian", PASSWORD, now).unwrap();
+    TestApp {
+        router: router(service, accounts, web_dir),
+        cookie: format!("{}={token}", auth::COOKIE),
+    }
+}
+\end{lstlisting}
+
+and
+`send_as` lets a test choose the cookie, or none, and read the `Set-Cookie` header:
+
+\begin{lstlisting}
+async fn send_as(
+    app: &TestApp,
+    cookie: Option<&str>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    // ... JSON body if given
+    let response = app.router.clone().oneshot(request.unwrap()).await.unwrap();
+    let status = response.status();
+    let set_cookie = response
+        .headers()
+        .get("set-cookie")
+        .map(|v| v.to_str().unwrap().to_string());
+    // ... parse the JSON body
+}
+\end{lstlisting}
+
+Because the ordinary `get`/`post` helpers send the librarian's cookie, the forty existing API
+tests kept working unchanged: they now also prove the library routes work \emph{when signed in}.
+The new tests use `send_as` for the other cases:
+
+\begin{lstlisting}
+#[tokio::test]
+async fn signing_out_ends_the_session_on_the_server() {
+    let app = app();
+    let (status, set_cookie, _) =
+        send_as(&app, Some(&app.cookie), "POST", "/api/logout", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(set_cookie.unwrap().contains("Max-Age=0"));
+
+    // A copy of the old cookie no longer works.
+    let (status, _, _) = send_as(&app, Some(&app.cookie), "GET", "/api/books", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // ...
+}
+\end{lstlisting}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.42\linewidth} X@{}}
+\toprule
+\textbf{Web test} & \textbf{What it proves}\\
+\midrule
+\texttt{library\_\allowbreak{}routes\_\allowbreak{}need\_\allowbreak{}a\_\allowbreak{}session} & Every library route answers 401 without a cookie and
+  with a forged one; a refused write changes nothing\\
+\texttt{health\_\allowbreak{}and\_\allowbreak{}unknown\_\allowbreak{}urls\_\allowbreak{}do\_\allowbreak{}not\_\allowbreak{}need\_\allowbreak{}a\_\allowbreak{}session} & \texttt{route\_layer} guards only
+  matched routes: health is public, a typo is still 404\\
+\texttt{signing\_\allowbreak{}in\_\allowbreak{}sets\_\allowbreak{}a\_\allowbreak{}protective\_\allowbreak{}cookie\_\allowbreak{}that\_\allowbreak{}opens\_\allowbreak{}the\_\allowbreak{}library} & Login returns the
+  user, the cookie has all four attributes, and that cookie works for the library and
+  \texttt{/api/me}\\
+\texttt{a\_\allowbreak{}wrong\_\allowbreak{}password\_\allowbreak{}gets\_\allowbreak{}no\_\allowbreak{}cookie} & Wrong password and unknown user both give 401
+  \texttt{invalid\_credentials} and no \texttt{Set-Cookie}\\
+\texttt{signing\_\allowbreak{}out\_\allowbreak{}ends\_\allowbreak{}the\_\allowbreak{}session\_\allowbreak{}on\_\allowbreak{}the\_\allowbreak{}server} & Logout clears the cookie
+  \emph{and} kills the session: a copied cookie stops working\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{5. End to end, with curl against the real server}
+Finally, the real binary with a real SQLite file, driven by curl. The cookie jar file (\texttt{-c}
+to save, \texttt{-b} to send) plays the browser:
+
+\begin{lstlisting}[style=plain,language={}]
+printf '%s\n' 'correct horse battery staple' | libris --data-dir $S user add kala --password-stdin
+libris --data-dir $S serve --port 3918 &
+curl -i localhost:3918/api/books                                   # no cookie
+curl -i -c jar -H 'content-type: application/json' \
+  -d '{"username":"kala","password":"correct horse battery staple"}' localhost:3918/api/login
+curl -b jar localhost:3918/api/me
+curl -b jar -X POST localhost:3918/api/logout
+curl -b jar localhost:3918/api/books                               # the same cookie again
+sqlite3 $S/libris.db "PRAGMA user_version; SELECT count(*) FROM sessions;"
+\end{lstlisting}
+
+The responses:
+
+\begin{lstlisting}[style=plain,language={}]
+--- no cookie:
+HTTP/1.1 401 Unauthorized
+{"error":"unauthenticated","message":"sign in first"}
+--- login:
+HTTP/1.1 200 OK
+set-cookie: libris_session=<64 hex chars>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
+{"username":"kala"}
+--- with cookie:
+{"username":"kala"}        (GET /api/books: 200)
+--- logout, then the same cookie:
+204
+{"error":"unauthenticated","message":"sign in first"}
+--- what the database holds:
+3        (schema version: migration 3 ran)
+0        (sessions left after logout)
+\end{lstlisting}
+
+\textbf{What it proves:} everything the in-process tests cannot: the real cookie header a real
+HTTP client receives, the migration applied to a real file, and that logout really removed the row
+from disk.
+
+\subsection{Trade-offs and what is not done yet}
+
+\begin{without}
+Without sessions, every request would carry the password, the browser would have to keep it, and
+every click would pay a 30 ms Argon2 check. Without the server-side session table, a stolen cookie
+could not be revoked: it would work until it expired.
+\end{without}
+
+\begin{itemize}
+  \item \textbf{No rate limit on login yet.} Argon2 makes each guess slow, but nothing stops many
+    guesses in a row. A limit per address is planned before deployment.
+  \item \textbf{The accounts mutex is held during Argon2.} A login holds the lock for tens of
+    milliseconds, and every request needs that lock to check its session, so a login briefly delays
+    other requests, and it blocks a tokio worker thread. Fine for a handful of librarians; the next
+    step would be `tokio::task::spawn_blocking` and checking the password outside the lock.
+  \item \textbf{The web UI now gets 401 everywhere.} It has no sign-in page yet; Lesson 37 adds it.
+  \item \textbf{The CLI and MCP over stdio stay unauthenticated} on purpose: whoever can run the
+    binary on the machine can already open `libris.db` directly, so a password there would protect
+    nothing. The trust boundary is the network, and that is where the guard now stands.
+\end{itemize}
+
+\begin{exercise}
+\begin{enumerate}
+  \item Add a test to the service that a session is still valid one second before
+    `SESSION_LIFETIME_SECS` and gone at exactly that second, then add the same boundary check for
+    `remove_expired_sessions` in the contract suite. Which test already covers part of this?
+  \item Implement a \emph{sliding} expiry: each time `session_user` succeeds and the session is
+    more than half used up, move `expires_at` forward. What new method does `SessionRepository`
+    need, and what does the web layer need to send so the browser's `Max-Age` follows along?
+\end{enumerate}
+\end{exercise}
+
+% ============================================================================
+\lesson{37}{Signing in from the web UI}{auth state on the client, a route guard, one global 401 handler, open redirects, TanStack Query cache}{feat(web): add the sign-in page and sign-out}
+
+After Lesson 36 the server refused every library request without a session, and the web UI had
+no way to get one: every page showed 401 errors. This lesson gives the browser a sign-in page, a
+way to know whether it is signed in, and a single place that reacts when it no longer is.
+
+\begin{note}[What the browser does not need to do]
+The session cookie is `HttpOnly`, so JavaScript can neither read nor write it. The browser stores
+it after `POST /api/login` and sends it with every later request by itself. During development
+the Vite dev server proxies `/api` to the Rust server, so the page and the API share one origin
+and the cookie flows without any CORS credentials setup. The UI code never touches the token.
+\end{note}
+
+\subsection{Who am I: signed out is data, not an error}
+
+The app asks `GET /api/me` once, through a TanStack Query hook:
+
+\begin{lstlisting}[language=TypeScript]
+export function useMe() {
+  return useQuery({
+    queryKey: keys.me,
+    queryFn: async () => {
+      try {
+        return await api.me()
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) return null
+        throw error
+      }
+    },
+    retry: false,
+    // Only a sign-in, a sign-out or a 401 changes it; see `queryClient.ts`.
+    staleTime: Infinity,
+    retryOnMount: false,
+  })
+}
+\end{lstlisting}
+
+The query has three outcomes, and they mean different things:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Server answer} & \textbf{\texttt{me}} & \textbf{What the app shows}\\
+\midrule
+200 \texttt{\{"username"\}} & data: the user & the app\\
+401 \texttt{unauthenticated} & data: \texttt{null} & the sign-in page\\
+no answer (server down) & error & the app, with its \enquote{can't reach the server} banner\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{why}
+Turning the 401 into `null` makes \enquote{signed out} an ordinary state the app can route on,
+while \enquote{server unreachable} stays an error. If both were errors, an offline server would
+show a sign-in form, and the librarian would type a correct password into a page that can never
+succeed, instead of seeing the real problem.
+\end{why}
+
+\subsection{The guard}
+
+Every app page sits inside `RequireSignIn`:
+
+\begin{lstlisting}[language=TypeScript]
+export function RequireSignIn({ children }: { children: ReactNode }) {
+  const me = useMe()
+  const location = useLocation()
+
+  // Asking the server who we are: show the empty background, not a flash of
+  // the app or of the sign-in page.
+  if (me.isPending) return <div aria-busy="true" className="h-screen bg-app" />
+
+  if (me.data === null) {
+    return <Navigate to={loginPath(location.pathname + location.search)} replace />
+  }
+  return children
+}
+\end{lstlisting}
+
+and the routes put the sign-in page outside it:
+
+\begin{lstlisting}[language=TypeScript]
+export const routes: RouteObject[] = [
+  { path: '/login', element: <LoginPage /> },
+  {
+    path: '/',
+    element: (
+      <RequireSignIn>
+        <AppShell />
+      </RequireSignIn>
+    ),
+    children: [ /* ... the pages ... */ ],
+  },
+]
+\end{lstlisting}
+
+\begin{why}
+The guard is a convenience, not the protection. Anyone can change JavaScript in their own browser
+and skip it; they would still get nothing, because the server checks the session on every
+library request (Lesson 36). The guard only spares a signed-out visitor a screen full of 401
+errors and takes them where they can fix it. Security lives on the server; the client only
+reflects it.
+\end{why}
+
+\subsection{One place that reacts to 401}
+
+A session can end while a page is open: it expires after 12 hours, or the account is removed.
+Rather than checking for 401 in every page, the app has one `QueryClient`, built in one function
+that both the real app and the tests use:
+
+\begin{lstlisting}[language=TypeScript]
+export function isSignedOut(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401 && error.code === 'unauthenticated'
+}
+
+export function createQueryClient({ retry = true }: { retry?: boolean } = {}) {
+  const signOutOn401 = (error: unknown) => {
+    if (isSignedOut(error)) client.setQueryData(keys.me, null)
+  }
+  const client: QueryClient = new QueryClient({
+    queryCache: new QueryCache({ onError: signOutOn401 }),
+    mutationCache: new MutationCache({ onError: signOutOn401 }),
+    defaultOptions: {
+      queries: {
+        staleTime: 30_000,
+        refetchOnWindowFocus: false,
+        // Retrying a 401 cannot help; retry other failures as TanStack does by default.
+        retry: retry ? (count, error) => !isSignedOut(error) && count < 3 : false,
+      },
+    },
+  })
+  return client
+}
+\end{lstlisting}
+
+Any query or mutation that gets `401 unauthenticated` sets `me` to `null`; the guard re-renders
+and redirects. The check reads the error \emph{code}, not only the status: a wrong password is also
+a 401, but with the code `invalid_credentials`, and a failed sign-in must not count as being signed
+out. This is the stable error code from Lesson 16 paying off again.
+
+\begin{without}
+Without the global handler, each page would need its own \enquote{if 401, go to login}, and the
+first page that forgot it would leave an expired session staring at a broken table. Without the
+retry rule, TanStack would retry each 401 three times, with growing delays, before giving up:
+seconds of spinners for an answer that cannot change.
+\end{without}
+
+\subsection{Signing in and out, and the cache}
+
+\begin{lstlisting}[language=TypeScript]
+const notMe = (query: Query) => query.queryKey[0] !== keys.me[0]
+
+export function useLogin() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (credentials: Credentials) => api.login(credentials),
+    onSuccess: (me) => {
+      client.removeQueries({ predicate: notMe })
+      client.setQueryData(keys.me, me)
+    },
+  })
+}
+
+export function useLogout() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.logout(),
+    onSettled: () => {
+      client.removeQueries({ predicate: notMe })
+      client.setQueryData(keys.me, null)
+    },
+  })
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{The cache is emptied on both sign-in and sign-out}, so books and loans fetched under
+    one account can never appear for the next person at the same computer.
+  \item \textbf{Sign-out uses \texttt{onSettled}}, not `onSuccess`: even if the request fails (the server
+    is down), the screen stops showing library data.
+  \item \textbf{Everything except \texttt{me} is removed, and \texttt{me} is updated in place.} The first version
+    called `removeQueries()` with no filter. The tests caught it: after signing out, the page never
+    changed. Removing the `me` entry detached the `useMe` already on screen. It kept watching the
+    removed entry, and `setQueryData` created a new one that nothing on screen was subscribed to.
+\end{itemize}
+
+The sidebar footer shows who is signed in and a sign-out button:
+
+\begin{lstlisting}[language=TypeScript]
+{me.data && (
+  <div className="flex items-center gap-2 rounded-md px-2 py-1.5">
+    <Avatar name={me.data.username} size={24} />
+    {/* ... the name, and "Librarian" ... */}
+    <button type="button" onClick={() => logout.mutate()} disabled={logout.isPending}
+      aria-label="Sign out" title="Sign out">
+      <LogOut size={16} aria-hidden />
+    </button>
+  </div>
+)}
+\end{lstlisting}
+
+\subsection{Coming back to the right page, safely}
+
+A signed-out visitor to `/books?book=3` is sent to `/login?next=%2Fbooks%3Fbook%3D3` and returns
+there after signing in. The `next` value comes from the URL, so anyone can write it, and it is
+checked before use:
+
+\begin{lstlisting}[language=TypeScript]
+export function safeNext(next: string | null): string {
+  if (!next || !next.startsWith('/')) return '/'
+  if (next.startsWith('//') || next.startsWith('/\\')) return '/'
+  return next
+}
+
+export function loginPath(wanted: string): string {
+  return wanted === '/' ? '/login' : `/login?next=${encodeURIComponent(wanted)}`
+}
+\end{lstlisting}
+
+\begin{why}
+Without the check, a phishing email could link to the \emph{real} Libris sign-in page with
+`next=https://evil.example/login`. The librarian signs in on the genuine page, is sent straight on
+to a copy that says \enquote{session expired, please sign in again}, and types the password into
+the attacker's form. This is an \term{open redirect}. Only paths inside the app are allowed.
+`//evil.example` starts with a slash but browsers read it as \enquote{another website, same scheme},
+and they treat `/\evil.example` the same way, so both are refused.
+\end{why}
+
+\subsection{The sign-in page}
+
+`LoginPage` sits outside the app shell, so it wraps itself in `ThemeProvider` to follow the light
+or dark choice. Its choices are small but deliberate:
+
+\begin{itemize}
+  \item \textbf{One generic message} (\enquote{Wrong username or password.}), matching the server,
+    which never says which part was wrong.
+  \item \textbf{The username stays, the password is cleared} after a failure, as people expect.
+  \item \textbf{The \texttt{autoComplete} hints} (`username`, `current-password`) let password managers fill the
+    form, which encourages long, unique passwords.
+  \item \textbf{Already signed in?} The page redirects to `next` at once, so a bookmarked sign-in
+    page does not ask twice.
+\end{itemize}
+
+\begin{lstlisting}[language=TypeScript]
+function failure(error: unknown): string {
+  if (error instanceof ApiError && error.code === 'invalid_credentials') {
+    // The server does not say which part was wrong, and neither do we.
+    return 'Wrong username or password.'
+  }
+  if (error instanceof ApiError && error.code === 'network_error') return error.message
+  return error instanceof Error ? error.message : String(error)
+}
+\end{lstlisting}
+
+\begin{note}[A bug found by counting requests: 35,899 in three seconds]
+With the server stopped, the first version of the guard stayed on its empty loading background
+for ever. A debugging probe that counted `fetch` calls showed why: \textbf{35,899 requests in
+3 seconds}. The cycle:
+\begin{enumerate}
+  \item `/me` fails (server down), so the guard shows the app.
+  \item The sidebar mounts and calls `useMe` too. By default TanStack Query \emph{retries a failed
+    query whenever a new component starts using it} (`retryOnMount`).
+  \item A retrying query with no data goes back to \enquote{pending}, so the guard hides the app
+    again, unmounting the sidebar.
+  \item The retry fails, the app mounts, the sidebar mounts, and the loop starts over.
+\end{enumerate}
+The fix is one line, `retryOnMount: false` on `useMe`: a failed \enquote{who am I} is retried by a
+sign-in or a reload, not by every component that mounts. A test now fails if the app sends more
+than a handful of requests while the server is down, and that test was proven by putting the bug
+back and watching it fail (see below).
+\end{note}
+
+\begin{compare}[Compared with other approaches]
+Many React tutorials keep a JWT in `localStorage` and attach it to each request by hand. Any script
+that runs on the page (a compromised npm package, an injected snippet) can read `localStorage` and
+copy the token to another machine. An `HttpOnly` cookie cannot be read by scripts at all, and the
+server can end it at once, which a stateless JWT cannot do before it expires. A Django or Flask
+app with server-rendered pages does what Libris does: a session cookie plus a server-side session
+table, and a redirect to the login view on every protected page.
+\end{compare}
+
+\subsection{How it is tested}
+
+\subsubsection{The test render starts signed in}
+`renderApp` uses the same `createQueryClient` as the app, so the tests exercise the real 401
+handling. By default it seeds `me` in the cache, so the shell renders at once, exactly as it does in
+the browser after the first `/me`; the 70 earlier front-end tests needed no change. Sign-in tests
+pass `signedIn: false` and go through the real `/me` request:
+
+\begin{lstlisting}[language=TypeScript]
+export function renderApp(path = '/', { signedIn: startSignedIn = true } = {}) {
+  const client = createQueryClient({ retry: false })
+  if (startSignedIn) client.setQueryData(keys.me, signedIn)
+  // ... render the router at `path`
+}
+\end{lstlisting}
+
+`mockApi` answers `/me` with `signedIn` (\texttt{\{username: 'librarian'\}}) unless a test overrides
+it, and `signedOut` is the server's real 401 body, \texttt{\{error: 'unauthenticated', ...\}}.
+
+\subsubsection{The sign-in flow, with a mock that remembers}
+A mock answer can be a function, so `POST /login` can flip the session that `/me` reports:
+
+\begin{lstlisting}[language=TypeScript]
+let session: unknown = signedOut
+const fetchMock = mockApi({
+  ...library,
+  '/me': () => session,
+  'POST /login': () => {
+    session = { username: 'alice' }
+    return session
+  },
+})
+const { router } = renderApp('/books', { signedIn: false })
+
+expect(await screen.findByRole('heading', { name: 'Sign in to Libris' })).toBeInTheDocument()
+expect(router.state.location.search).toBe('?next=%2Fbooks')
+await signIn(user, 'alice', PASSWORD)
+expect(await screen.findByRole('heading', { name: 'Books' })).toBeInTheDocument()
+\end{lstlisting}
+
+The seven tests in `LoginPage.test.tsx`, and what each proves:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.44\linewidth} X@{}}
+\toprule
+\textbf{Test} & \textbf{Proves}\\
+\midrule
+signed-out visitor goes to sign in, then back & the guard, \texttt{next}, the login request body\\
+wrong name or password & the generic message; username kept, password cleared\\
+never follows \texttt{next} to another website & \texttt{//evil.example} lands on the dashboard\\
+skips the form when already signed in & \texttt{/login?next=/members} goes to Members\\
+shows who is signed in, signs out & the sidebar footer, \texttt{POST /logout}, back to sign-in\\
+session runs out mid-visit & a 401 from \texttt{/books} redirects through the global handler\\
+offline: the app and its banner, not a form & the error branch of the guard, and at most a handful of requests\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{Unit tests for the pure helpers}
+`lib/auth.test.ts` checks `safeNext` against every rejected form (`null`, empty, a bare word,
+`https://`, `//`, `/\`) and that `loginPath` encodes the wanted page. Pure functions need no
+rendering at all, so these tests are instant and exhaustive.
+
+\subsubsection{The regression test, and checking that it checks}
+\begin{lstlisting}[language=TypeScript]
+const fetchMock = mockApi('offline')
+renderApp('/', { signedIn: false })
+expect(await screen.findByRole('alert')).toHaveTextContent("Can't reach the Libris server")
+// One attempt per query, not a retry loop.
+await new Promise((resolve) => setTimeout(resolve, 200))
+expect(fetchMock.mock.calls.length).toBeLessThan(20)
+\end{lstlisting}
+
+A test that passes proves little until you have seen it fail. So the fix was reverted for one run
+(`retryOnMount: true`): this test failed, the other six passed, and with the fix restored all
+seven passed. That is a hand-made \term{mutation test}: break the code on purpose, and check that
+the test notices.
+
+\subsubsection{The rest of the net}
+`npm run check` runs the type checker, the linter, Prettier and all 77 Vitest tests;
+`npm run build` proves the production bundle builds, as CI does on every pull request. The
+server side of sign-in keeps its own Rust tests from Lesson 36.
+
+\begin{exercise}
+When the global handler signs the browser out because a session ran out mid-visit, the sign-in page
+looks exactly as for a first visit. Make it say \enquote{Your session expired. Please sign in again.}
+in that case only. Where does the information have to travel from (the 401 handler, the guard, the
+redirect URL or router state), and how would you test it with `mockApi` and `renderApp`?
+\end{exercise}
+
+% ============================================================================
+\section{What comes next}
+
+The rest of the plan turns accounts into a server that is safe to put online, then puts it there.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Lesson} & \textbf{Topic} & \textbf{What it adds}\\
+\midrule
+38 & API tokens & \texttt{libris token create} prints a token once and stores its hash; scripts
+  and agents send it as a bearer token; tokens can be revoked.\\
+39 & MCP over HTTP & The same MCP server, reachable over streamable HTTP behind token
+  authentication.\\
+40 & Audit log & Who did what and when, written in the same transaction as the change.\\
+41 & Container & A multi-stage Dockerfile: build the UI, build the binary, run as non-root.\\
+42 & First deploy & Fly.io with a persistent volume for the database, health checks and HTTPS.\\
+43 & Operations & Deploy on tag from CI, backups with \texttt{VACUUM INTO}, logs and a security
+  checklist.\\
+\bottomrule
+\end{tabularx}
+\end{center}

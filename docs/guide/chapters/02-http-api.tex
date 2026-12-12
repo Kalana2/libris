@@ -1,0 +1,264 @@
+\chapter{An HTTP API}
+
+Chapter 1 ended with a CLI: one command, one process, then exit. A web UI needs a program that
+keeps running and answers requests. These six lessons add `libris serve`, a JSON API built with
+\term{axum} on the \term{tokio} runtime, without changing a single rule in the domain or the
+service.
+
+% ============================================================================
+\lesson{14}{serve and the first route}{async/.await, the tokio runtime, axum Router}{feat(cli): add serve command with axum health endpoint}
+
+The first route only says the server is alive:
+
+\begin{lstlisting}
+pub async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+}
+\end{lstlisting}
+
+The server itself is a `Router` that maps paths to handlers, served on a TCP listener:
+
+\begin{lstlisting}
+let runtime = tokio::runtime::Runtime::new()?;
+runtime.block_on(async {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+})
+\end{lstlisting}
+
+\subsubsection{What async means}
+A server spends most of its time waiting: for a connection, for bytes, for the client to read.
+An `async fn` can pause at each `.await` and let the same thread serve another request in the
+meantime. \term{tokio} is the scheduler that decides which paused task runs next.
+
+`main` stays an ordinary function: `serve` builds the runtime itself and blocks on the server. So
+only the code that needs async is async, and the CLI commands stay plain synchronous code.
+
+\begin{compare}
+This is Python's `asyncio` (an event loop running coroutines) with one important difference: a
+Rust `async fn` does nothing until it is awaited or spawned. Calling it only builds a value (a
+\term{future}) describing the work. In C++ terms, a future is a compiler-generated state machine,
+like a C++20 coroutine.
+\end{compare}
+
+\begin{why}
+`127.0.0.1` means \enquote{this machine only}. With no authentication yet, nothing else on the
+network may reach the server. Chapter 6 starts the work needed before that can change.
+\end{why}
+
+% ============================================================================
+\lesson{15}{Shared state and the read endpoints}{Arc<Mutex<..>>, extractors, DTOs with Serialize}{feat(cli): add read-only API endpoints with shared service state}
+
+Every request needs the same `LibraryService`. axum runs requests on several threads at once, so
+the service is shared like this:
+
+\begin{lstlisting}
+/// The one service every request shares. `Arc` lets many requests own it
+/// at once; `Mutex` lets only one of them use it at a time.
+pub type AppState<S> = Arc<Mutex<LibraryService<S>>>;
+\end{lstlisting}
+
+\begin{itemize}
+  \item \term{Arc} (atomically reference-counted) is shared ownership: each request holds a
+    pointer, and the service is freed when the last one is dropped.
+  \item \term{Mutex} makes access exclusive. Rust will not even compile code that touches the
+    service without locking it first, because the data lives \emph{inside} the mutex.
+\end{itemize}
+
+Handlers receive what they need through \term{extractors}, function parameters that axum fills
+in from the request:
+
+\begin{lstlisting}
+pub async fn get_book<S>(
+    State(state): State<AppState<S>>,
+    AppPath(id): AppPath<u32>,
+) -> Result<Json<BookDto>, ApiError>
+where
+    S: Store + Send + 'static,
+{
+    let service = lock(&state);
+    let book = service.get_book(BookId(id))?;
+    Ok(Json(BookDto::from(&book)))
+}
+\end{lstlisting}
+
+The response is a \term{DTO} (data transfer object): a separate struct describing the JSON,
+with `#[derive(Serialize)]`. The domain `Book` has no serde derives at all.
+
+\begin{why}
+The JSON shape is a promise to clients. Keeping it in its own type means renaming a field in the
+domain cannot silently change the API, and the API can show things the domain does not have (a
+status as the string \texttt{"borrowed"}).
+\end{why}
+
+\begin{compare}
+In C++ you would pair a `std::shared_ptr` with a `std::mutex` and rely on discipline to always lock
+before use. Rust's `Mutex<T>` owns the data, so \enquote{forgot to lock} is a compile error, not a
+data race found in production. Python's GIL hides the problem; Rust makes it explicit and safe.
+\end{compare}
+
+% ============================================================================
+\lesson{16}{Errors as HTTP responses}{the orphan rule, a newtype with IntoResponse, status codes}{feat(cli): map library errors to HTTP status codes and JSON bodies}
+
+Handlers return `Result<_, ApiError>`, and axum turns an `ApiError` into a response because it
+implements `IntoResponse`. Why a new type instead of implementing it for `LibrisError` directly?
+
+\begin{note}[The orphan rule]
+Rust only allows `impl Trait for Type` if the trait or the type is defined in your crate.
+`IntoResponse` belongs to axum and `LibrisError` to the library crate, so the binary may not
+connect them. It wraps the error in its own `ApiError` and implements the trait for that.
+\end{note}
+
+The mapping is an exhaustive `match`, so a new error variant cannot ship without a status code:
+
+\begin{lstlisting}
+fn status(error: &LibrisError) -> StatusCode {
+    use LibrisError as E;
+    match error {
+        E::BookNotFound(_) | E::MemberNotFound(_) | E::LoanNotFound(_) /* ... */ => {
+            StatusCode::NOT_FOUND
+        }
+        E::BookAlreadyBorrowed | E::BookStillBorrowed(_) /* ... */ => StatusCode::CONFLICT,
+        E::EmptyName | E::InvalidEmail | E::InvalidPages /* ... */ => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        E::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        // ...
+    }
+}
+\end{lstlisting}
+
+Every error body has the same shape, with a stable machine-readable code:
+
+\begin{lstlisting}[style=plain,language={}]
+HTTP/1.1 409 Conflict
+{"error": "book_still_borrowed", "message": "book 1 is still on loan"}
+\end{lstlisting}
+
+\begin{why}
+Clients react to `error`, never to `message`, so messages can be reworded freely. Storage errors
+are logged on the server and sent to clients only as \enquote{internal storage error}, because
+file paths and I/O details help attackers, not users.
+\end{why}
+
+\begin{without}
+Returning 500 for everything makes the client unable to tell \enquote{you asked for something that
+does not exist} (404, fix your request) from \enquote{the server is broken} (500, retry later).
+\end{without}
+
+% ============================================================================
+\lesson{17}{Write endpoints}{Deserialize, deny\_unknown\_fields, a custom extractor}{feat(cli): add write endpoints for books, members and loans}
+
+Request bodies are structs with `Deserialize`:
+
+\begin{lstlisting}
+/// Body of `POST /api/books`. Unknown fields are rejected, so a typo such as
+/// `"titel"` fails loudly instead of being ignored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewBook {
+    id: u32,
+    title: String,
+    author: String,
+    year: u16,
+    pages: u16,
+}
+\end{lstlisting}
+
+The handler validates through the builder, then calls the service. Creating returns
+\texttt{201 Created} with the new book.
+
+axum's own `Json` extractor answers a bad body in plain text. Libris wraps it in `AppJson`, which
+converts every rejection into an `ApiError`, so even \enquote{that is not JSON} comes back in the
+standard \texttt{\{"error", "message"\}} shape:
+
+\begin{lstlisting}
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(ApiError))]
+pub struct AppJson<T>(pub T);
+\end{lstlisting}
+
+\begin{why}
+`deny_unknown_fields` catches typos at the boundary. Without it, \texttt{\{"titel": "Dune"\}}
+would be accepted and the book created without its title check ever seeing the mistake (it would
+fail later as a missing title, with a confusing message).
+\end{why}
+
+% ============================================================================
+\lesson{18}{Lost, damaged and repair}{closures (impl FnOnce), rules that span entities}{feat(service): add mark lost, mark damaged and repair use cases}
+
+Marking a book lost is a rule about one book (Lesson 3), but \enquote{a book on loan must be
+returned first} spans two entities, so it belongs in the service:
+
+\begin{lstlisting}
+/// Fails with `BookNotFound` for an unknown book, or `BookStillBorrowed`
+/// if the book has an open loan.
+fn ensure_not_on_loan<S>(store: &S, id: BookId) -> Result<(), LibrisError>
+where
+    S: BookRepository + LoanRepository,
+{ /* ... */ }
+\end{lstlisting}
+
+Three use cases share the same steps (get, change, store), so the change itself is passed in as a
+closure:
+
+\begin{lstlisting}
+fn change_book<S: BookRepository>(
+    store: &mut S,
+    id: BookId,
+    change: impl FnOnce(&mut Book) -> Result<(), LibrisError>,
+) -> Result<(), LibrisError> {
+    let mut book = store.get_book(id)?;
+    change(&mut book)?;
+    store.update_book(book)
+}
+
+// Book::repair is a method, and a method is a function: pass it directly.
+self.store.transaction(|store| change_book(store, id, Book::repair))
+\end{lstlisting}
+
+`impl FnOnce(&mut Book) -> Result<..>` means \enquote{any function or closure that takes a mutable
+book and may fail, called at most once}. The change runs on a copy and is stored only if it
+succeeded, so a refused change leaves storage untouched.
+
+\begin{compare}
+A closure is a Python `lambda` that can hold several statements, or a C++ lambda. Rust has three
+closure traits: `Fn` (may be called many times, only reads), `FnMut` (may be called many times,
+may change what it captured), and `FnOnce` (called once, may consume what it captured). Asking for
+the most permissive one the code needs (`FnOnce` here) lets callers pass the widest range of
+closures.
+\end{compare}
+
+% ============================================================================
+\lesson{19}{CORS, consistent errors and API docs}{tower-http layers, a fallback route, README}{feat(cli): allow the local front-end dev server through CORS}
+
+During development the web UI runs on its own dev server (\texttt{localhost:5173}) and calls the
+API on \texttt{localhost:3000}. Browsers block that by default, because a different port is a
+different \term{origin}. \term{CORS} headers tell the browser which other origins may call:
+
+\begin{lstlisting}
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(ALLOWED_ORIGINS.map(HeaderValue::from_static))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_headers([header::CONTENT_TYPE])
+}
+\end{lstlisting}
+
+A \term{layer} (from \texttt{tower}) wraps every route, like middleware in Express or Django. The
+same lesson added a fallback, so an unknown URL also answers in the JSON error shape
+(\texttt{route\_not\_found}), and documented every endpoint in the README. The chapter closed with
+\texttt{v1.1.0}.
+
+\begin{why}
+The allowed origins are an explicit list, not \texttt{*}. A wildcard would let any web page you
+visit call your local Libris API from your browser.
+\end{why}
+
+\begin{exercise}
+With `libris serve` running, try
+\texttt{curl -i -X POST localhost:3000/api/books -d '\{\}'} (no content type), then again with
+\texttt{-H 'content-type: application/json'}. Explain the two different status codes (415 and 422)
+from Lesson 17's extractor.
+\end{exercise}

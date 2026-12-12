@@ -1,0 +1,623 @@
+\chapter{Foundations}
+
+The first thirteen lessons build a complete command-line library manager: the rules of the
+domain, one error type, storage behind traits, a service that runs the use cases, a CLI, and
+data saved to JSON files. Every later chapter reuses this core unchanged in spirit.
+
+% ============================================================================
+\lesson{1}{Project setup and tooling}{cargo, git, pre-commit, rustfmt, clippy}{chore: initial project with pre-commit hooks}
+
+The first lesson writes no library code at all. It sets up the machinery that checks every later
+lesson: Cargo for building and testing, git for history, and pre-commit hooks that refuse a
+commit unless the code is formatted, lint-free and tested.
+
+\begin{lstlisting}[style=plain,language={}]
+cargo new libris          # Cargo.toml + src/main.rs + a git repository
+cargo run                 # build and run
+cargo test                # build and run every test
+cargo fmt --all           # format the code
+cargo clippy --all-targets -- -D warnings   # lint; every warning is an error
+\end{lstlisting}
+
+The hooks live in `.pre-commit-config.yaml`. Each one is a command that must succeed:
+
+\begin{lstlisting}[style=plain,language={}]
+- id: cargo-fmt-check
+  entry: cargo fmt --all -- --check
+- id: cargo-clippy
+  entry: cargo clippy --all-targets -- -D warnings
+- id: cargo-test
+  entry: cargo test
+\end{lstlisting}
+
+\begin{why}
+Checks that run by themselves are checks that actually happen. Formatting stops being a matter of
+taste (rustfmt decides), clippy catches mistakes the compiler allows, and the tests run before
+code leaves your machine, not after someone else finds the bug. \texttt{-D warnings} turns every
+warning into an error, so warnings never pile up into noise nobody reads.
+\end{why}
+
+\begin{without}
+Unformatted diffs bury real changes, warnings accumulate until the one that matters is lost, and
+a broken test is discovered days later by someone who has to work out which commit broke it.
+The cost is a few seconds per commit.
+\end{without}
+
+\begin{compare}
+Cargo is pip, venv, pytest and setuptools in one tool, or CMake plus a package manager plus a
+test runner in C++. Clippy plays the role of pylint or clang-tidy, but it ships with the
+toolchain, so every Rust project has it.
+\end{compare}
+
+\begin{note}[A detail worth knowing]
+The `cargo-fmt` hook in this repository runs `cargo fmt --all && git add -u`: it formats and then
+stages the formatted files. That is why files sometimes show as already staged after the hooks
+have run.
+\end{note}
+
+% ============================================================================
+\lesson{2}{The Book struct}{modules, structs, private fields, getters, newtype, Display, unit tests}{feat(domain): add Book entity with BookId newtype}
+
+A book has an ID, a title, an author, a year and a page count. In Rust that is a `struct`:
+
+\begin{lstlisting}
+/// A unique ID for a book. Wrapping u32 means a BookId
+/// can never be mixed up with a MemberId later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BookId(pub u32);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Book {
+    id: BookId,
+    title: String,
+    author: String,
+    year: u16,
+    pages: u16,
+    status: BookStatus,
+}
+\end{lstlisting}
+
+Four ideas arrive at once.
+
+\subsubsection{The newtype}
+`BookId(u32)` is a struct with one unnamed field. At run time it is exactly a `u32`, with no cost
+at all. At compile time it is a different type, so a function that wants a `BookId` cannot be
+handed a `MemberId` or a plain number by mistake.
+
+\subsubsection{Private fields and getters}
+The fields have no `pub`, so code outside the module cannot touch them. Reading goes through
+getters:
+
+\begin{lstlisting}
+pub fn title(&self) -> &str {
+    &self.title
+}
+pub fn year(&self) -> u16 {
+    self.year
+}
+\end{lstlisting}
+
+`&str` borrows the title instead of copying it: the caller gets a read-only view into the book's
+own string. Small `Copy` values such as `u16` are simply returned.
+
+\subsubsection{Display}
+`Display` is the trait behind `println!("{book}")`. Implementing it decides how a book looks to a
+person: \texttt{[7] Dune by Frank Herbert (1965, 412 pages)}. `Debug` (derived) is the
+developer's view, printed with `{:?}`.
+
+\subsubsection{Unit tests next to the code}
+Each file ends with a `#[cfg(test)] mod tests` block. `cfg(test)` means the block is compiled only
+by `cargo test`, so tests cost nothing in the real binary.
+
+\begin{why}
+Private fields are what make rules enforceable. If anyone could write `book.status = Borrowed`,
+the lending rules of Lesson 3 would be suggestions. With private fields, the only way to change a
+book is through methods that check.
+\end{why}
+
+\begin{without}
+Without the newtype, `lend_book(member_id, book_id)` with the arguments swapped compiles and
+silently lends the wrong book. Without private fields, every rule in the domain can be bypassed
+from anywhere.
+\end{without}
+
+\begin{compare}
+Python has no real privacy (`_title` is a convention), and a `NewType` in `typing` is only checked
+by a separate tool. C++ has `private:` and could wrap an int in a struct, but rarely does because
+of the boilerplate. Rust makes the newtype one line and free.
+\end{compare}
+
+\begin{exercise}
+Try to call a function that takes a `BookId` with a `MemberId`. Read the compiler's error message
+carefully: it names both types. Then add a test that checks the `Display` output of a book.
+\end{exercise}
+
+% ============================================================================
+\lesson{3}{BookStatus: a state machine in an enum}{enum, exhaustive match, \&mut self, Result, if let, matches!}{feat(domain): add BookStatus with lend/return rules}
+
+A book is available, borrowed, lost or damaged. That is an `enum`, and every change of status is
+a method that checks where the book is now:
+
+\begin{lstlisting}
+/// Available -> Borrowed.
+pub fn lend(&mut self) -> Result<(), LibrisError> {
+    match self.status {
+        BookStatus::Available => {
+            self.status = BookStatus::Borrowed;
+            Ok(())
+        }
+        BookStatus::Borrowed => Err(LibrisError::BookAlreadyBorrowed),
+        BookStatus::Lost => Err(LibrisError::BookLost),
+        BookStatus::Damaged => Err(LibrisError::BookDamaged),
+    }
+}
+\end{lstlisting}
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\small,
+  st/.style={draw=accent,fill=accentsoft,rounded corners=3pt,minimum width=22mm,minimum height=8mm},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[st] (a) {Available};
+  \node[st,right=22mm of a] (b) {Borrowed};
+  \node[st,below=12mm of a] (d) {Damaged};
+  \node[st,below=12mm of b] (l) {Lost};
+  \draw[ar] ([yshift=1.5mm]a.east) -- node[above,font=\scriptsize\sffamily]{lend} ([yshift=1.5mm]b.west);
+  \draw[ar] ([yshift=-1.5mm]b.west) -- node[below,font=\scriptsize\sffamily]{return\_book} ([yshift=-1.5mm]a.west -| a.east);
+  \draw[ar] ([xshift=-2mm]d.north) -- node[left,font=\scriptsize\sffamily]{repair} ([xshift=-2mm]a.south);
+  \draw[ar] ([xshift=2mm]a.south) -- node[right,font=\scriptsize\sffamily]{mark\_damaged} ([xshift=2mm]d.north);
+  \draw[ar] (a.south east) -- node[pos=0.35,right,font=\scriptsize\sffamily]{mark\_lost} (l.north west);
+\end{tikzpicture}
+\end{center}
+
+`&mut self` means the method may change the book; `&self` only reads it. The compiler checks
+that nobody else is looking at the book while it changes.
+
+The `match` has no `_ =>` wildcard. That is deliberate: if a fifth status is ever added, every
+`match` on `BookStatus` stops compiling until it says what the new status means there. The
+Damaged status was added exactly that way, as this lesson's exercise, and the compiler listed
+every place to update.
+
+\begin{why}
+The rules live in one place, next to the data. A borrowed book cannot be lent again no matter
+which program asks: the CLI, the web UI and an AI agent all go through `lend()`. Returning
+`Result` instead of printing makes the method usable anywhere: the caller decides whether the
+error becomes a CLI message, an HTTP 409 or an MCP tool error.
+\end{why}
+
+\begin{without}
+With a status string (\enquote{borrowed}) and `if` checks scattered through the program, a typo
+(\enquote{borowed}) compiles, and a new status silently falls through every check that forgot it.
+\end{without}
+
+\begin{compare}
+A Python `Enum` plus `if`/`elif` has no exhaustiveness check. C++'s `switch` on an `enum class`
+can warn about missing cases, but only as a warning and only without a `default`. Rust's `match`
+makes a missing case a compile error.
+\end{compare}
+
+% ============================================================================
+\lesson{4}{Member and MemberId}{reusing patterns, validation in constructors}{feat(domain): add Member entity with MemberId newtype and validation}
+
+Members reuse every pattern from books: a newtype ID, private fields, getters. What is new is a
+constructor that can refuse:
+
+\begin{lstlisting}
+pub fn new(
+    id: MemberId,
+    name: impl Into<String>,
+    email: impl Into<String>,
+) -> Result<Self, LibrisError> {
+    let name = name.into();
+    let email = email.into();
+    if name.trim().is_empty() {
+        return Err(LibrisError::EmptyName);
+    }
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err(LibrisError::NameTooLong);
+    }
+    if !email.contains('@') {
+        return Err(LibrisError::InvalidEmail);
+    }
+    Ok(Self { id, name, email, borrow_limit: DEFAULT_BORROW_LIMIT })
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item `impl Into<String>` accepts a `&str` or a `String`, so callers write
+    `Member::new(id, "Alice", "a@b.c")` without `.to_string()` everywhere.
+  \item `chars().count()` counts characters, not bytes: \enquote{Ñandú} is 5 characters but 7 bytes.
+\end{itemize}
+
+\begin{why}
+\enquote{Parse, don't validate}: if the constructor is the only way to get a `Member`, then every
+`Member` anywhere in the program is valid. Nothing downstream needs to check the email again.
+\end{why}
+
+\begin{without}
+Validation would have to be repeated (or forgotten) in the CLI, the web handlers and the MCP
+tools. Sooner or later one front door would let an empty name through.
+\end{without}
+
+% ============================================================================
+\lesson{5}{Loan: dates and Option}{chrono, Option, is\_overdue}{feat(domain): add Loan entity with chrono dates and overdue check}
+
+A loan connects a book and a member for a period, and may or may not have been returned.
+\enquote{May or may not} is `Option`:
+
+\begin{lstlisting}
+pub struct Loan {
+    id: LoanId,
+    book_id: BookId,
+    member_id: MemberId,
+    loan_date: NaiveDate,
+    due_date: NaiveDate,
+    return_date: Option<NaiveDate>,
+}
+
+/// Days past the due date for an open loan, or `None` if it isn't overdue.
+pub fn days_overdue(&self, today: NaiveDate) -> Option<i64> {
+    if self.is_returned() || today <= self.due_date {
+        return None;
+    }
+    Some((today - self.due_date).num_days())
+}
+\end{lstlisting}
+
+`NaiveDate` (from the `chrono` crate) is a calendar date with no time or time zone: exactly what
+a due date is. `today` is a parameter rather than read from the clock inside the method, so tests
+can ask \enquote{is it overdue on 1 February?} without waiting for February.
+
+\begin{why}
+`Option` makes \enquote{no value} part of the type. The compiler will not let you use a return date
+without first handling the case where there is none.
+\end{why}
+
+\begin{without}
+A null or a sentinel date (\enquote{1970-01-01 means not returned}) eventually gets used as a real
+date, and some report says a loan came back fifty years ago.
+\end{without}
+
+\begin{compare}
+`Option<NaiveDate>` is Python's `Optional[date]`, except that Python lets you call
+`.year` on `None` and fails at run time, and C++'s `std::optional`, except that dereferencing an
+empty optional in C++ is undefined behaviour.
+\end{compare}
+
+\begin{exercise}
+Write a test for the boundary: a loan due on 15 January is not overdue on 15 January and is one
+day overdue on 16 January. (The real test is called `nothing_is_overdue_on_the_due_date`.)
+\end{exercise}
+
+% ============================================================================
+\lesson{6}{LibrisError: one error type}{custom error enum, thiserror, the ? operator}{refactor(error): replace string errors with LibrisError enum}
+
+The first versions returned `Result<(), String>`. This lesson replaces the strings with one enum
+for the whole application:
+
+\begin{lstlisting}
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum LibrisError {
+    #[error("book is already borrowed")]
+    BookAlreadyBorrowed,
+    #[error("book {0} not found")]
+    BookNotFound(BookId),
+    #[error("storage error: {0}")]
+    Storage(String),
+    // ... one variant per thing that can go wrong
+}
+\end{lstlisting}
+
+`thiserror` turns each `#[error("...")]` into a `Display` implementation, so the message lives
+next to the variant. The `?` operator then makes error handling one character:
+
+\begin{lstlisting}
+let member = Member::new(id, name, email)?;   // on Err, return it from here
+\end{lstlisting}
+
+\begin{why}
+An enum can be matched. The web layer (Lesson 16) turns `BookNotFound` into HTTP 404 and
+`BookAlreadyBorrowed` into 409 by matching on the variant, never by parsing message text. Tests
+compare exact errors: `assert_eq!(result, Err(LibrisError::BookLost))`.
+\end{why}
+
+\begin{without}
+With strings, the only way to tell errors apart is to compare text, so changing a message (fixing
+a typo) silently breaks every caller that matched on it.
+\end{without}
+
+\begin{compare}
+This is a Python exception hierarchy flattened into one type, except that the possible errors are
+part of the function's signature. `?` is roughly \enquote{let the exception propagate}, but explicit:
+you can see every place an error can leave a function.
+\end{compare}
+
+% ============================================================================
+\lesson{7}{Repository traits and an in-memory store}{traits, HashMap, Interface Segregation}{feat(service): add repositories and LibraryService with lend/return}
+
+Where do books live? The service should not care. A \term{trait} describes what storage can do,
+without saying how:
+
+\begin{lstlisting}
+pub trait BookRepository {
+    fn add_book(&mut self, book: Book) -> Result<(), LibrisError>;
+    fn get_book(&self, id: BookId) -> Result<Book, LibrisError>;
+    fn update_book(&mut self, book: Book) -> Result<(), LibrisError>;
+    fn remove_book(&mut self, id: BookId) -> Result<Book, LibrisError>;
+    fn list_books(&self) -> Result<Vec<Book>, LibrisError>;
+}
+\end{lstlisting}
+
+The first implementation kept a `HashMap<BookId, Book>`. There were three small traits (books,
+members, loans) instead of one big \enquote{Storage} trait.
+
+\begin{note}[How this looks today]
+The signature above is the current one. Lesson 31 changed reads to return owned values, Lesson 32
+renamed `add` to `add_book` so one type can implement all three traits, and Lesson 33's step 1
+made `list_books` return a `Result`. The idea is unchanged.
+\end{note}
+
+\begin{why}
+\term{Interface Segregation}: code that only needs books depends only on `BookRepository`. And
+because the service depends on traits, a new storage (JSON in Lesson 12, SQLite in Lesson 33) is
+a new implementation, with no change to the service (\term{Open/Closed}).
+\end{why}
+
+\begin{compare}
+A trait is a C++ abstract base class or a Python `Protocol`/ABC, with one big difference: the
+compiler checks at compile time that an implementation has every method with the right types.
+\end{compare}
+
+% ============================================================================
+\lesson{8}{LibraryService and dependency injection}{generics, trait bounds, dependency injection}{feat(service): add repositories and LibraryService with lend/return}
+
+Use cases that involve several entities live in a service. Lending checks the member, builds a
+loan, changes the book and stores both:
+
+\begin{lstlisting}
+pub struct LibraryService<S: Store> {
+    store: S,
+}
+
+impl<S: Store> LibraryService<S> {
+    pub fn new(store: S) -> Self {
+        Self { store }
+    }
+    // lend_book, return_book, overdue_loans, ...
+}
+\end{lstlisting}
+
+`LibraryService<S: Store>` is generic: it works with any type that implements the storage
+traits, and whoever creates it chooses which (\term{dependency injection}). Tests pass an
+in-memory store; the real program passes SQLite. (In Lesson 8 the parameters were three
+repository types, `<B, M, L>`; Lesson 32 merged them into one `Store`.)
+
+\begin{why}
+\term{Dependency Inversion}: the important code (the rules) does not depend on the details
+(files, databases). The details depend on the traits the rules define.
+\end{why}
+
+\begin{without}
+A service that creates its own JSON files inside `lend_book` cannot be tested without touching
+the disk, and changing to a database means rewriting the use cases.
+\end{without}
+
+\begin{compare}
+Generics in Rust are \term{monomorphised}, like C++ templates: the compiler makes one copy of
+`LibraryService` per store type, so calls are direct and as fast as hand-written code. Unlike C++
+templates, the bound `S: Store` is checked where the generic is defined, so errors point at your
+code, not deep inside an instantiation.
+\end{compare}
+
+% ============================================================================
+\lesson{9}{A builder for Book}{Builder pattern, method chaining, Option fields}{feat(domain): add Book builder with required-field and page validation}
+
+`Book::new(id, title, author, year, pages)` has five positional arguments, two of them `u16`:
+easy to swap year and pages without noticing. A builder names every value:
+
+\begin{lstlisting}
+let book = Book::builder()
+    .id(BookId(1))
+    .title("Dune")
+    .author("Frank Herbert")
+    .year(1965)
+    .pages(412)
+    .build()?;               // checks everything, returns Result
+\end{lstlisting}
+
+The builder collects `Option`s and checks them all in `build()`:
+
+\begin{lstlisting}
+pub fn build(self) -> Result<Book, LibrisError> {
+    let id = self.id.ok_or(LibrisError::MissingField("id"))?;
+    let title = self
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .ok_or(LibrisError::MissingField("title"))?;
+    // ... author, year, pages
+    if pages == 0 {
+        return Err(LibrisError::InvalidPages);
+    }
+    Ok(Book::new(id, title, author, year, pages))
+}
+\end{lstlisting}
+
+`Book::new` became private, so the builder is the only way to make a book. Each setter takes
+`mut self` and returns `Self`, which is what lets the calls chain.
+
+\begin{why}
+Named steps make call sites readable and swaps impossible, and one `build()` is the single place
+where a book is validated. Later, the JSON loader, the SQLite loader, the web handler and the MCP
+tool all build books through it, so a bad stored record is rejected exactly like bad user input.
+\end{why}
+
+\begin{compare}
+Python solves this with keyword arguments (`Book(title="Dune", pages=412)`). Rust has none, so
+the builder pattern, familiar from Java and C++, fills the gap.
+\end{compare}
+
+% ============================================================================
+\lesson{10}{A library crate and integration tests}{crate layout, lib.rs, the tests/ folder}{refactor: split into library and binary crates with integration tests}
+
+The code moved from `main.rs` into a library crate (`src/lib.rs`) that the binary uses like any
+other dependency:
+
+\begin{lstlisting}
+//! Libris: a library management system.
+pub mod domain;
+pub mod repository;
+pub mod service;
+
+pub use domain::error::LibrisError;
+\end{lstlisting}
+
+Files in `tests/` are \term{integration tests}: separate programs that can only use the
+library's public API, exactly as an outside user would.
+
+\begin{why}
+A library can be reused: the web server, the MCP server and the tests all use the same crate.
+Integration tests check the public API as a whole (add a book, register a member, lend, return),
+which unit tests inside a module cannot.
+\end{why}
+
+\begin{without}
+In a binary-only crate, every `pub fn` that nothing calls yet is \enquote{dead code}, and with
+\texttt{-D warnings} that blocks the commit. In a library, public items are part of the API and
+never count as dead.
+\end{without}
+
+% ============================================================================
+\lesson{11}{The command-line interface}{clap derive, subcommands, a composition root}{feat(cli): add clap CLI with book, member and loan commands}
+
+`clap` turns a Rust type into a command-line parser. The type is the documentation:
+
+\begin{lstlisting}
+#[derive(Debug, Parser)]
+#[command(name = "libris", version, about)]
+pub struct Cli {
+    /// Directory that holds the library database (libris.db)
+    #[arg(long, global = true, default_value = "data")]
+    pub data_dir: PathBuf,
+    #[command(subcommand)]
+    pub command: TopCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Add a book to the library
+    AddBook {
+        #[arg(long)] id: u32,
+        #[arg(long)] title: String,
+        // ...
+    },
+    /// List all books
+    ListBooks,
+    // ...
+}
+\end{lstlisting}
+
+The `///` comments become the `--help` text, and the field types are parsed and checked
+(`--year abc` is refused before any Libris code runs). `execute()` maps each command to a service
+call and returns the text to print. It never prints itself, which makes it easy to test.
+
+\begin{why}
+The CLI is a thin translation layer: parse, call the service, format. It contains no rules, so
+the same rules hold when the web UI and MCP arrive later.
+\end{why}
+
+\begin{compare}
+`clap` derive is Python's `argparse` or `click`, but the parsed result is a typed enum you
+`match` on, so forgetting to handle a command is a compile error.
+\end{compare}
+
+% ============================================================================
+\lesson{12}{JSON persistence}{serde, file I/O, atomic writes, a second repository}{feat(repo): add JSON-backed book repository}
+
+Data must survive between runs. This lesson added JSON repositories that load a file when opened
+and rewrite it after every change. Three ideas carry over to everything that followed.
+
+\subsubsection{Records separate the file format from the domain}
+The JSON shape is a private `BookRecord`, with `serde` derives. Converting a record back into a
+`Book` goes through the builder, so a hand-edited file with \texttt{"pages": 0} is rejected:
+
+\begin{lstlisting}
+impl TryFrom<BookRecord> for Book {
+    type Error = LibrisError;
+    fn try_from(record: BookRecord) -> Result<Self, LibrisError> {
+        let mut book = Book::builder()
+            .id(BookId(record.id))
+            .title(record.title)
+            // ...
+            .build()?;
+        match record.status {
+            StatusRecord::Available => {}
+            StatusRecord::Borrowed => book.lend()?,
+            StatusRecord::Lost => book.mark_lost(),
+            StatusRecord::Damaged => book.mark_damaged(),
+        }
+        Ok(book)
+    }
+}
+\end{lstlisting}
+
+\subsubsection{Atomic writes}
+A crash halfway through writing would leave a truncated file. So the file is written to
+`books.json.tmp` and then renamed over the real one. On the same disk, a rename is atomic: the
+file is either completely old or completely new.
+
+\begin{lstlisting}
+fs::write(&tmp, text).map_err(storage_error)?;
+fs::rename(&tmp, path).map_err(storage_error)
+\end{lstlisting}
+
+\subsubsection{A second implementation of the same traits}
+`JsonBookRepository` implemented `BookRepository`, so the service did not change at all. That is
+Lessons 7 and 8 paying off.
+
+\begin{without}
+Without the record types, renaming a domain field would silently change the file format and make
+old files unreadable. Without the atomic rename, a crash or full disk mid-write destroys the
+library.
+\end{without}
+
+\begin{note}[What was still missing]
+Each file was written separately, so lending (book file, then loan file) could be interrupted
+between the two writes, and two processes could overwrite each other's files. Chapter 5 fixes
+both.
+\end{note}
+
+% ============================================================================
+\lesson{13}{Overdue report and v1 polish}{iterators, filter, map, sort\_by\_key, README, a release tag}{feat(cli): add overdue, find-book and remove-book commands}
+
+The overdue report is a pipeline of iterator steps:
+
+\begin{lstlisting}
+pub fn overdue_loans(&self, today: NaiveDate) -> Result<Vec<(Loan, i64)>, LibrisError> {
+    let mut overdue: Vec<(Loan, i64)> = self
+        .store
+        .list_loans()?
+        .into_iter()
+        .filter_map(|loan| loan.days_overdue(today).map(|days| (loan, days)))
+        .collect();
+    overdue.sort_by_key(|(loan, days)| (Reverse(*days), loan.id().0));
+    Ok(overdue)
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item `filter_map` keeps only the loans where `days_overdue` is `Some`, and keeps the number too.
+  \item `Reverse(days)` sorts most-overdue first; the loan ID breaks ties so the order is stable.
+  \item Nothing runs until `collect()`: iterators are lazy, like Python generators.
+\end{itemize}
+
+The lesson closed v1 with a README and the tag `v1.0.0`.
+
+\begin{compare}
+This is a Python list comprehension plus `sorted(key=...)`, and C++20 ranges. Rust's iterator
+chains compile down to the same loop you would write by hand.
+\end{compare}
+
+\begin{exercise}
+Add a `--limit N` option to the `overdue` command using `.take(n)` on the iterator. Where should
+the limit live: in the service or in the CLI? (Hint: is it a rule of the library, or a choice of
+how to display?)
+\end{exercise}

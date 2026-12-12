@@ -1,0 +1,679 @@
+\chapter{How Libris is tested}
+
+Every lesson in this guide ends with green tests, and many lessons introduced a new way of
+testing. This appendix collects them in one place: what each method is, when it is the right one,
+real code from the repository, what it proves, and where it stops.
+
+% ============================================================================
+\section{The test pyramid in this project}
+
+At the time of writing, `cargo test` and the front-end checks run these suites:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l r X@{}}
+\toprule
+\textbf{Suite} & \textbf{Tests} & \textbf{What it covers}\\
+\midrule
+Library unit tests & 179 & Domain rules, stores, contract suites, services\\
+Binary unit tests & 97 & CLI parsing, HTTP API, sign-in, MCP tools\\
+\texttt{tests/library\_flow.rs} & 3 & Whole flows through the public API\\
+\texttt{tests/persistence.rs} & 2 & Data survives restarts, JSON and SQLite\\
+\texttt{tests/processes.rs} & 7 & Real \texttt{libris} processes side by side\\
+Doc tests & 1 & The \texttt{lend\_book} example compiles and runs\\
+Front end (Vitest) & 67 & Pure helpers, pages, dialogs, the API client\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Most tests are small and fast (unit tests), fewer are wide and slower (processes, end-to-end).
+That is the classic \term{test pyramid}: many cheap tests at the bottom catch most mistakes
+quickly; a few expensive tests at the top prove the parts really work together.
+
+One rule runs through all of them: \textbf{test the happy path and every error branch}. If
+`lend()` can fail in three ways, there are tests for all three, because error branches are
+exactly the code that runs rarely and therefore breaks unnoticed.
+
+% ============================================================================
+\section{Unit tests next to the code}
+
+Each source file ends with a test module that is compiled only by `cargo test`:
+
+\begin{lstlisting}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book(id: u32) -> Book {
+        Book::builder()
+            .id(BookId(id))
+            .title("Dune")
+            .author("Frank Herbert")
+            .year(1965)
+            .pages(412)
+            .build()
+            .unwrap()
+    }
+    // ...
+}
+\end{lstlisting}
+
+Small \term{fixtures} such as `book(id)` keep each test about one idea instead of twenty lines of
+setup. Tests compare \emph{exact} errors, not just \enquote{it failed}:
+
+\begin{lstlisting}
+assert_eq!(
+    s.lend_book(BookId(1), MemberId(1), date(2026, 1, 2)),
+    Err(LibrisError::BookAlreadyBorrowed)
+);
+\end{lstlisting}
+
+When the success type cannot be compared or printed, `let ... else` pulls the error out and fails
+the test with a clear message otherwise (from `src/mcp/mod.rs`):
+
+\begin{lstlisting}
+let Err(error) = server().get_book(Parameters(GetBook { book_id: 9 })).await else {
+    panic!("expected a tool error for an unknown book");
+};
+assert_eq!(error, "book 9 not found");
+\end{lstlisting}
+
+\textbf{Proves:} one function or type follows its rules, including every refusal.
+\textbf{Limits:} says nothing about whether the pieces fit together.
+
+\begin{compare}[In Python and C++]
+This is a pytest file per module, or a GoogleTest suite per class, except that Rust keeps the
+tests in the same file and can reach private functions through `use super::*`. `unwrap()` in a
+test plays the role of a bare `assert` on success: a panic fails the test.
+\end{compare}
+
+% ============================================================================
+\section{Injecting time}
+
+Code that reads the clock cannot be tested at a chosen moment. So Libris reads the clock only at
+the edge (CLI, handlers) and passes the date in:
+
+\begin{lstlisting}
+/// Days past the due date for an open loan, or `None` if it isn't overdue.
+pub fn days_overdue(&self, today: NaiveDate) -> Option<i64> {
+\end{lstlisting}
+
+The account tests do the same with a fixed Unix time, which makes expiry testable to the second:
+
+\begin{lstlisting}
+const NOW: i64 = 1_800_000_000;
+// ...
+let end = NOW + SESSION_LIFETIME_SECS;
+assert!(s.session_user(&token, end - 1).is_ok());
+assert_eq!(s.session_user(&token, end), Err(LibrisError::Unauthenticated));
+\end{lstlisting}
+
+\textbf{Proves:} boundary behaviour (due date itself, the expiry second) without waiting.
+\textbf{Limits:} the one line that reads the real clock is not covered; keep it trivial.
+
+\begin{compare}[In Python and C++]
+Python projects often patch the clock (`freezegun`, `unittest.mock.patch`). Passing the time as a
+parameter needs no tool and cannot leak into other tests.
+\end{compare}
+
+% ============================================================================
+\section{Integration tests through the public API}
+
+Files in `tests/` are separate programs that see only what the crate makes public, exactly like
+an outside user. `tests/persistence.rs` runs one scenario against both disk stores through a
+generic function:
+
+\begin{lstlisting}
+#[test]
+fn sqlite_data_survives_restarts() {
+    data_survives_restarts(|dir| {
+        LibraryService::new(SqliteStore::open(dir.path().join("libris.db")).unwrap())
+    });
+}
+
+/// `open` starts the service on the data in `dir`, like starting the
+/// program again.
+fn data_survives_restarts<S: Store>(open: impl Fn(&TempDir) -> LibraryService<S>) {
+\end{lstlisting}
+
+\textbf{Proves:} whole flows work (add, lend, restart, return, lend again) and the public API is
+enough to do them. \textbf{Limits:} slower to read when they fail; the unit tests point at the
+exact cause.
+
+% ============================================================================
+\section{Contract tests}
+
+\begin{sloppypar}
+A \term{contract test} is written once and run against every implementation of a trait. Each
+rule is a generic function; a macro turns the list into one `#[test]` per store (from
+`src/repository/contract.rs`):
+\end{sloppypar}
+
+\begin{lstlisting}
+fn loans_outlive_a_removed_book<S: Store>(mut store: S) {
+    store.add_book(book(1)).unwrap();
+    let mut returned = loan(1, 1);
+    returned.mark_returned(date(2026, 1, 5)).unwrap();
+    store.add_loan(returned.clone()).unwrap();
+
+    store.remove_book(BookId(1)).unwrap();
+    assert_eq!(store.get_loan(LoanId(1)).unwrap(), returned);
+}
+
+contract_tests!(in_memory, (super::super::in_memory::InMemoryStore::new(), ()));
+// ... json (with its TempDir kept alive) and sqlite
+\end{lstlisting}
+
+The same pattern covers accounts and sessions (`user_contract_tests!`) for the in-memory and
+SQLite stores.
+
+\textbf{Proves:} the Liskov Substitution Principle, executably: the service can use any store and
+see the same behaviour, including errors and rollback. \textbf{Limits:} only covers what the
+contract says; store-specific behaviour (WAL mode, migrations) still needs its own tests.
+
+\begin{compare}[In Python and C++]
+pytest does this with a parametrised fixture (`@pytest.fixture(params=[...])`); GoogleTest with
+typed tests (`TYPED_TEST_SUITE`). The idea is identical: one test body, many implementations.
+\end{compare}
+
+% ============================================================================
+\section{Failure injection}
+
+How do you prove a transaction is all-or-nothing? Make the second write fail on purpose.
+`FailingStore` in `src/service/library.rs` wraps an in-memory store and breaks one chosen write:
+
+\begin{lstlisting}
+enum FailOn {
+    AddLoan,
+    UpdateLoan,
+    ListLoans,
+}
+
+impl LoanRepository for FailingStore {
+    fn add_loan(&mut self, loan: Loan) -> Result<(), LibrisError> {
+        self.check(FailOn::AddLoan)?;
+        self.inner.add_loan(loan)
+    }
+    // ...
+}
+\end{lstlisting}
+
+\begin{lstlisting}
+#[test]
+fn failed_loan_write_leaves_the_book_available() {
+    let mut s = failing_service();
+    s.store.fail_on = Some(FailOn::AddLoan);
+    assert_eq!(
+        s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1)),
+        Err(LibrisError::Storage("disk full".into()))
+    );
+    // The book was updated before the loan write failed; the
+    // transaction undid it.
+    assert!(s.get_book(BookId(1)).unwrap().is_available());
+    assert!(s.loans().unwrap().is_empty());
+}
+\end{lstlisting}
+
+`ListLoans` proves a different rule: a failed read must be an error, never an empty list that
+would let `remove_book` delete a book that is on loan.
+
+\textbf{Proves:} behaviour on failures that are hard to cause for real (a full disk at exactly the
+wrong moment). \textbf{Limits:} the fake fails where you tell it to; real failures can happen in
+places you did not think of.
+
+\begin{compare}[In Python and C++]
+In Python you would use `unittest.mock` with `side_effect=IOError`; in C++ a mock class with
+GoogleMock. Rust needs no framework: the trait is the seam, and a test-only struct implements it.
+\end{compare}
+
+% ============================================================================
+\section{Testing storage for real}
+
+Fakes are not enough for storage code: the point is to touch a real disk. Tests create a
+temporary directory with the `tempfile` crate, which deletes it when the test ends:
+
+\begin{lstlisting}
+#[test]
+fn corrupt_json_is_a_storage_error() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("books.json");
+    fs::write(&path, "this is not json").unwrap();
+    let result = JsonStore::open(dir.path());
+    assert!(matches!(result, Err(LibrisError::Storage(_))));
+}
+\end{lstlisting}
+
+Other storage tests in the same spirit:
+
+\begin{sloppypar}
+\begin{itemize}
+  \item \textbf{Migrations:} `a_version_1_database_is_upgraded_and_keeps_its_data` builds a
+    database exactly as v1.4 left it, opens it with today's code and checks the books survived.
+  \item \textbf{The schema itself:} `the_schema_rejects_impossible_rows` and
+    `a_plain_password_cannot_be_stored` insert bad rows with raw SQL and expect the `CHECK`
+    constraints to refuse them.
+  \item \textbf{What is on disk:} `the_password_is_nowhere_in_the_data_directory` scans every byte
+    of the database and its WAL files for the password after `libris user add`.
+\end{itemize}
+\end{sloppypar}
+
+\textbf{Proves:} the code works with real files, real SQL and real upgrades.
+\textbf{Limits:} slower than in-memory tests, and a temporary directory is not a full disk or a
+network drive.
+
+% ============================================================================
+\section{Process-level tests}
+
+Concurrency between programs can only be tested with real programs. Cargo gives integration tests
+the path of the built binary, and the tests start it like a user would (from
+`tests/processes.rs`):
+
+\begin{lstlisting}
+fn start(dir: &Path, args: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_libris"))
+        .arg("--data-dir")
+        .arg(dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn processes_writing_at_once_lose_nothing() {
+    let dir = TempDir::new().unwrap();
+    let children: Vec<Child> = (1..=8)
+        .map(|id| add_book(dir.path(), &id.to_string()))
+        .collect();
+    // ... wait for all, then all 8 books must be there
+}
+\end{lstlisting}
+
+The account tests type a password through a pipe, exactly like
+`printf '%s\n' "$PW" | libris user add alice --password-stdin`.
+
+\subsection{Run concurrency tests many times}
+
+The first run of these tests passed. Run twenty times, 8 of 20 failed: several processes creating
+a new database at once hit \enquote{database is locked} during the switch to WAL mode, which
+`busy_timeout` does not cover. After the fix, 40 of 40 runs passed. The loop used:
+
+\begin{lstlisting}[style=plain,language={}]
+for i in $(seq 20); do
+  cargo test -q --test processes 2>&1 | grep -E "test result" | cut -c1-40
+done | sort | uniq -c
+\end{lstlisting}
+
+\textbf{Proves:} the binary works end to end and several copies cooperate.
+\textbf{Limits:} timing-dependent; a pass once is weak evidence, so repeat.
+
+% ============================================================================
+\section{HTTP tests without a network}
+
+An axum `Router` is a \texttt{tower} service: a function from request to response. Tests call it
+directly with `oneshot`, so no port is opened and no network is involved (from `src/web/mod.rs`):
+
+\begin{lstlisting}
+async fn send_as(
+    app: &TestApp,
+    cookie: Option<&str>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    // ...
+    let response = app.router.clone().oneshot(request.unwrap()).await.unwrap();
+    // ...
+}
+\end{lstlisting}
+
+`TestApp` holds a router whose `librarian` account is already signed in, so the 40-odd endpoint
+tests send a valid cookie by default, and the sign-in tests use `send_as` with no cookie, a
+forged one, or one taken from a `Set-Cookie` header.
+
+Other web tests worth knowing:
+\begin{sloppypar}
+\begin{itemize}
+  \item \textbf{CORS:} a preflight `OPTIONS` request from \texttt{localhost:5173} is allowed, one
+    from \texttt{evil.example} is not.
+  \item \textbf{Error codes:} `every_error_has_its_own_code` puts every `LibrisError` variant in a
+    list and checks that the codes are all different.
+  \item \textbf{Static files:} a temporary \enquote{built UI} directory checks that `/books` gets
+    `index.html` while `/api/nope` gets a JSON 404.
+\end{itemize}
+\end{sloppypar}
+
+\textbf{Proves:} routing, status codes, JSON shapes, cookies and middleware.
+\textbf{Limits:} skips the real TCP server; the curl checks (below) cover that.
+
+\begin{compare}[In Python and C++]
+This is Flask's `app.test_client()` or Django's test `Client`: requests go straight into the
+application object.
+\end{compare}
+
+% ============================================================================
+\section{MCP tests over an in-memory pipe}
+
+MCP speaks JSON-RPC over stdin and stdout. Tests replace those with `tokio::io::duplex`, an
+in-memory pipe, and talk to the server exactly as an agent app would:
+
+\begin{lstlisting}
+async fn start() -> Self {
+    let (client, server_end) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = server().serve(tokio::io::split(server_end)).await.unwrap();
+        running.waiting().await.unwrap();
+    });
+    // ... send "initialize", check the server name, send "initialized"
+}
+\end{lstlisting}
+
+The tests check the difference between a \term{tool error}, which the model reads and can recover
+from, and a protocol error:
+
+\begin{lstlisting}
+// Not a protocol error: a tool result the model reads, listing the
+// valid values so it can correct itself and call again.
+let result = &reply["result"];
+assert_eq!(result["isError"], true);
+\end{lstlisting}
+
+\textbf{Proves:} the real protocol exchange, schemas included.
+\textbf{Limits:} a real agent's choices are not tested; Lesson 30 connected Claude by hand for that.
+
+% ============================================================================
+\section{Front-end tests}
+
+The web UI uses \term{Vitest} (a test runner) and \term{Testing Library} (render a component, then
+find things the way a user would: by role and visible text). Pure helpers are tested like Rust
+functions (from `web/src/lib/loans.test.ts`):
+
+\begin{lstlisting}[language=TypeScript]
+describe('loanState', () => {
+  it('uses the server overdue list, not the clock', () => {
+    const overdue = new Set([2])
+    expect(loanState(loan(1, '2026-01-15'), overdue)).toBe('borrowed')
+    expect(loanState(loan(2, '2026-01-15'), overdue)).toBe('overdue')
+  })
+})
+\end{lstlisting}
+
+Page tests render the whole app at a URL with `renderApp` and answer its requests with
+`mockApi`, a fake `fetch` keyed by method and path (from `web/src/pages/LoansPage.test.tsx`):
+
+\begin{lstlisting}[language=TypeScript]
+it('lists open loans by due date with overdue ones marked', async () => {
+  mockApi(library)
+  renderApp('/loans')
+  await vi.waitFor(() => expect(titles()).toEqual(['Dune', 'Emma']))
+  // ...
+})
+\end{lstlisting}
+
+`mockApi('offline')` makes every request fail like a stopped server, and a `Reply(409, ...)`
+answers with an error body, so error messages and empty states are tested too.
+
+\textbf{Proves:} pages show the right things and send the right requests.
+\textbf{Limits:} the fake API can drift from the real one; the DTO shapes and the curl checks keep
+them honest.
+
+% ============================================================================
+\section{Doc tests}
+
+The example in `lend_book`'s doc comment is compiled and run by `cargo test`:
+
+\begin{lstlisting}
+/// let mut service = LibraryService::new(InMemoryStore::new());
+/// // ... add a book and a member
+/// let loan_id = service.lend_book(BookId(1), MemberId(1), today).unwrap();
+/// assert_eq!(service.loans().unwrap()[0].id(), loan_id);
+\end{lstlisting}
+
+\textbf{Proves:} documentation cannot go stale: when Lesson 32 changed the constructor and Lesson
+33 made `loans()` return a `Result`, this example failed until it was updated.
+\textbf{Limits:} examples show usage, not edge cases.
+
+% ============================================================================
+\section{End-to-end checks by hand}
+
+Some checks are worth doing against the real program before a release:
+
+\begin{lstlisting}[style=plain,language={}]
+libris --data-dir /tmp/t serve --port 3918 &
+curl -i localhost:3918/api/books                    # 401 unauthenticated
+curl -i -c jar -H 'content-type: application/json' \
+  -d '{"username":"kala","password":"..."}' localhost:3918/api/login
+curl -b jar localhost:3918/api/me                   # {"username":"kala"}
+curl -b jar -X POST localhost:3918/api/logout       # 204
+curl -b jar localhost:3918/api/books                # 401 again
+\end{lstlisting}
+
+The import and export round trip was checked the same way, on a \emph{copy} of real data:
+import, run `serve` and the CLI side by side, export, then compare the JSON with the original.
+
+\textbf{Proves:} the whole stack, real sockets included. \textbf{Limits:} manual; once a check
+matters often, it should become an automated test.
+
+% ============================================================================
+\section{Automation: hooks and CI}
+
+Tests only help if they run. The pre-commit hooks run `cargo fmt`, `cargo clippy -D warnings`, `cargo test` and the web checks before every commit, and GitHub Actions runs the
+same hooks by id on a clean machine for every pull request:
+
+\begin{lstlisting}[style=plain,language={}]
+- name: Lint
+  run: pre-commit run cargo-clippy --all-files
+- name: Test
+  run: pre-commit run cargo-test --all-files
+\end{lstlisting}
+
+`-D warnings` turns lint warnings into errors, so an unused variable or a suspicious pattern
+blocks the commit instead of piling up.
+
+% ============================================================================
+\section{Mutation thinking: does the test test anything?}
+
+A passing test is only evidence if it would fail when the code is wrong. The cheapest check is to
+break the code on purpose and watch the test fail:
+
+\begin{sloppypar}
+\begin{itemize}
+  \item Remove `self.store.transaction(...)` around `lend_book`:
+    `failed_loan_write_leaves_the_book_available` must fail.
+  \item Replace `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK` in `SqliteStore::transaction` with
+    `SELECT 1`: the SQLite contract tests for transactions must fail.
+  \item Delete the dummy-hash `verify` call in `authenticate`: the timing exercise of Lesson 35
+    shows the leak.
+\end{itemize}
+\end{sloppypar}
+
+Revert each change afterwards. Tools such as \texttt{cargo-mutants} automate this idea.
+
+% ============================================================================
+\section{Before you commit}
+
+\begin{itemize}[label={\setlength{\fboxsep}{0pt}\fbox{\phantom{\rule{0.6em}{0.6em}}}}]
+  \item New behaviour has a test for the happy path and for every error branch.
+  \item Time and randomness come in as parameters or stay at the edge.
+  \item A new store implementation runs the contract suites.
+  \item Multi-step writes have a failure-injection test.
+  \item Concurrency tests were run many times, not once.
+  \item `pre-commit run --all-files` is green.
+\end{itemize}
+
+\begin{exercise}
+Pick a test you did not write, for example `only_one_of_two_racing_lends_wins`. Break the code it
+protects in the smallest way you can think of (remove `next_loan_id` from the transaction, or
+change `BEGIN IMMEDIATE` to `BEGIN`), and run it twenty times with the loop above. Does it fail
+every time, sometimes, or never? What does that tell you about the test?
+\end{exercise}
+
+\chapter{Reference}
+
+% ============================================================================
+\section{Commands cheat sheet}
+
+\subsection{Rust}
+\begin{lstlisting}[style=plain,language={}]
+cargo run -- <args>                         # build and run libris
+cargo test                                  # every unit, integration and doc test
+cargo test --lib contract                   # only tests whose name contains "contract"
+cargo fmt --all                             # format
+cargo clippy --all-targets -- -D warnings   # lint, warnings are errors
+pre-commit run --all-files                  # every hook, without committing
+\end{lstlisting}
+
+\subsection{Web UI (in web/)}
+\begin{lstlisting}[style=plain,language={}]
+npm install          # once
+npm run dev          # UI with live reload on :5173 (needs `cargo run -- serve`)
+npm run check        # tsc + oxlint + prettier --check + vitest
+npm run format       # format the front end
+npm run build        # production build into web/dist, served by libris serve
+\end{lstlisting}
+
+\subsection{libris}
+\begin{lstlisting}[style=plain,language={}]
+libris [--data-dir DIR] <command>        # default DIR is ./data (holds libris.db)
+
+libris add-book --id 1 --title Dune --author "Frank Herbert" --year 1965 --pages 412
+libris list-books | find-book --text dune | remove-book --id 1
+libris mark-lost --id 1 | mark-damaged --id 1 | repair --id 1
+libris add-member --id 1 --name Alice --email alice@example.com
+libris list-members
+libris lend --book 1 --member 1 [--date 2026-01-01]
+libris return --loan 1 [--date 2026-01-10]
+libris overdue [--date 2026-02-01]
+
+libris serve [--port 3000] [--web-dir web/dist]   # HTTP API + web UI
+libris mcp                                        # MCP server over stdio
+libris import --from <DIR>        # JSON files into an empty database
+libris export --to <DIR>          # the database out to JSON files
+libris user add <NAME> [--password-stdin] | user list | user remove <NAME>
+\end{lstlisting}
+
+% ============================================================================
+\section{The git workflow}
+
+`master` always holds released, working code, and nobody commits to it directly. Every piece of
+work follows the same path:
+
+\begin{enumerate}
+  \item Branch from an up-to-date master:
+    `git switch master && git pull && git switch -c feat/auth`.
+  \item Commit in small steps, one \term{Conventional Commit} per lesson, with the hooks passing.
+  \item Push and open a pull request: `git push -u origin feat/auth`, then `gh pr create`.
+  \item Merge only after review and green CI, with a merge commit, so each lesson's commit stays
+    visible in history. Delete the branch.
+  \item Release by bumping the version in a pull request, then tagging master:
+    `git tag -a v1.4.0 -m "..."`, `git push origin v1.4.0`, `gh release create v1.4.0`.
+\end{enumerate}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Type} & \textbf{Use}\\
+\midrule
+\texttt{feat} & A new feature\\
+\texttt{fix} & A bug fix\\
+\texttt{refactor} & A change with no change in behaviour\\
+\texttt{test} & Tests only\\
+\texttt{docs} & Documentation\\
+\texttt{chore} & Tooling, configuration, version bumps\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Scopes name the layer: \texttt{domain}, \texttt{repo}, \texttt{service}, \texttt{cli},
+\texttt{error}, \texttt{tooling}, \texttt{web}, \texttt{auth}. For example
+\texttt{feat(repo): add SqliteStore with migrations and a shared store contract}.
+
+\begin{note}[A lesson learned]
+`v1.4.0` and then `v1.4.1` were tagged while `Cargo.toml` still said `1.3.0`, so the released
+binary reported the wrong version in `libris --version`, `/api/health` and the MCP server info. A
+tag points at a commit, and the version inside that commit is what ships. So the order is always:
+bump `Cargo.toml` in a pull request, merge it, \emph{then} tag. If a step such as \enquote{edit the
+file} is skipped, `git commit` has nothing to commit; check `git status` before moving on.
+\end{note}
+
+% ============================================================================
+\section{Continuous integration}
+
+`.github/workflows/ci.yml` runs on every pull request and every push to master. It does not
+define its own checks: it runs the pre-commit hooks by id, so the checks on your laptop and in CI
+can never drift apart.
+
+\begin{lstlisting}[style=plain,language={}]
+jobs:
+  rust:
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable   # with rustfmt and clippy
+      - uses: Swatinem/rust-cache@v2           # warm builds in about a minute
+      - run: pipx install "pre-commit==4.7.0"
+      - run: pre-commit run cargo-fmt-check --all-files
+      - run: pre-commit run cargo-clippy --all-files
+      - run: pre-commit run cargo-test --all-files
+  web:
+    steps:
+      - uses: actions/setup-node@v4            # Node 22, npm cache
+      - run: npm ci                            # exactly what package-lock.json says
+      - run: pre-commit run web-check --all-files
+      - run: npm run build                     # not a hook, but must work
+\end{lstlisting}
+
+\begin{itemize}
+  \item CI runs `cargo-fmt-check`, not `cargo-fmt`: CI judges code, it never changes it.
+  \item `permissions: contents: read`: the jobs can read the repository and nothing more.
+  \item `concurrency` cancels a run that is still going when a newer push arrives.
+\end{itemize}
+
+% ============================================================================
+\section{Glossary}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\bfseries\raggedright}p{40mm} X@{}}
+\toprule
+Term & Meaning\\
+\midrule
+Newtype & A struct with one field, such as \texttt{BookId(u32)}: free at run time, a distinct type
+  at compile time.\\
+Trait & A set of methods a type promises to have; Rust's interfaces.\\
+Generic & Code written once for many types, such as \texttt{LibraryService<S: Store>}.\\
+Monomorphisation & The compiler making one copy of generic code per concrete type, like C++
+  templates.\\
+Result & \texttt{Ok(value)} or \texttt{Err(error)}: a function that can fail says so in its type.\\
+Option & \texttt{Some(value)} or \texttt{None}: a value that may be missing.\\
+The ? operator & On \texttt{Err} (or \texttt{None}), return it from the current function at once.\\
+Borrow & A reference (\texttt{\&T} or \texttt{\&mut T}) that uses a value without owning it.\\
+Arc & Shared ownership across threads, freed when the last owner is dropped.\\
+Mutex & A lock that owns its data, so the data cannot be reached without locking.\\
+Future & The value an \texttt{async fn} returns: work that runs when awaited.\\
+Extractor & An axum handler parameter filled from the request (path, query, body, state).\\
+DTO & Data transfer object: a type that describes JSON on the wire, kept apart from the domain.\\
+Orphan rule & \texttt{impl Trait for Type} needs the trait or the type to be from your crate.\\
+CORS & Browser rules for which other origins (scheme, host, port) may call an API.\\
+MCP & Model Context Protocol: how AI agents discover and call tools.\\
+JSON-RPC & The request and response format MCP messages use.\\
+Unit of Work & Several writes collected into one unit that is kept or undone as a whole.\\
+Transaction & The database's unit of work: all of it is saved, or none.\\
+Savepoint & A transaction inside a transaction that can be rolled back on its own.\\
+Migration & A numbered schema change, run once per database, never edited after release.\\
+WAL & Write-ahead logging: writers append to a side file, so readers never wait for them.\\
+Busy timeout & How long SQLite waits for another process's lock before giving up.\\
+Contract test & One test suite run against every implementation of a trait.\\
+Liskov substitution & Any implementation must behave the same from the caller's point of view.\\
+Argon2id & A slow, memory-hard password hash designed to make guessing expensive.\\
+Salt & Random bytes mixed into each password hash, so equal passwords hash differently.\\
+PHC string & A hash stored with its algorithm, settings and salt in one text value.\\
+Constant-time comparison & A comparison whose speed does not depend on how much matched.\\
+\bottomrule
+\end{tabularx}
+\end{center}

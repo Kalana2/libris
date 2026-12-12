@@ -1,0 +1,395 @@
+\chapter{An MCP server for AI agents}
+
+The CLI serves people at a terminal, and the web UI serves people in a browser. This chapter adds a
+third kind of client: an AI agent such as Claude Code. The \term{Model Context Protocol} (MCP) is
+an open standard for that. A server describes a set of \term{tools} (names, descriptions and JSON
+schemas for their arguments), and the agent decides when to call them. `libris mcp` turns the
+library into such a server, again as a thin layer over the same `LibraryService`.
+
+% ============================================================================
+\lesson{27}{libris mcp over stdio}{MCP, JSON-RPC 2.0, the stdio transport, procedural macros, schemars}{feat(cli): add libris mcp, an MCP server over stdio with a library summary tool}
+
+\subsubsection{How an agent talks to Libris}
+With the \term{stdio transport}, the agent app starts `libris mcp` as a child process and talks
+to it through the child's standard input and output. Every message is one line of
+\term{JSON-RPC 2.0}: a request has an `id`, a `method` and `params`, and the reply carries the
+same `id` with either a `result` or an `error`.
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\small,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=3pt,minimum height=12mm,align=center,
+    inner xsep=8pt},
+  ar/.style={-{Stealth[length=2.2mm]},line width=0.6pt,color=muted}]
+  \node[box,fill=cmpsoft,minimum width=34mm] (agent) {Agent app\\\scriptsize\color{muted}Claude Code};
+  \node[box,fill=accentsoft,draw=accent,minimum width=34mm,right=40mm of agent] (srv) {libris mcp\\\scriptsize\color{muted}child process};
+  \node[box,minimum width=26mm,below=10mm of srv] (db) {LibraryService\\\scriptsize\color{muted}libris.db};
+  \draw[ar] ([yshift=3mm]agent.east) -- node[above,font=\scriptsize\sffamily]{stdin: requests} ([yshift=3mm]srv.west);
+  \draw[ar] ([yshift=-3mm]srv.west) -- node[below,font=\scriptsize\sffamily]{stdout: replies} ([yshift=-3mm]agent.east);
+  \draw[ar] (srv) -- (db);
+  \node[font=\scriptsize\sffamily,color=warn,right=3mm of srv,align=left] {stderr:\\logs only};
+\end{tikzpicture}
+\end{center}
+
+A conversation starts with an `initialize` handshake, then `tools/list` (what can you do?), then
+any number of `tools/call` requests. One call and its answer look like this:
+
+\begin{lstlisting}[style=plain,language={}]
+-> {"jsonrpc":"2.0","id":2,"method":"tools/call",
+    "params":{"name":"library_summary","arguments":{}}}
+<- {"jsonrpc":"2.0","id":2,"result":{
+     "content":[{"type":"text","text":"{\"books\":3, ...}"}],
+     "structuredContent":{"books":3,"available":1,"on_loan":2,"damaged":0,
+                          "lost":0,"members":2,"overdue_loans":1},
+     "isError":false}}
+\end{lstlisting}
+
+\subsubsection{Stdout is the protocol}
+Because the replies travel on stdout, a single stray `println!` would inject a line that is not
+JSON-RPC and break the connection. The module says so at the top, and its one log line goes to
+stderr, which agent apps show in their logs:
+
+\begin{lstlisting}
+pub fn serve<S>(service: LibraryService<S>, source: &Path) -> Result<(), Box<dyn Error>>
+where
+    S: Store + Send + 'static,
+{
+    let server = LibrisServer::new(service);
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        eprintln!("libris mcp: serving {} over stdio", source.display());
+        let running = server.serve(rmcp::transport::stdio()).await?;
+        running.waiting().await?;
+        Ok(())
+    })
+}
+\end{lstlisting}
+
+\subsubsection{Tools from attributes}
+Libris uses \term{rmcp}, the official Rust SDK. A tool is an ordinary `async fn` with a
+`#[tool]` attribute:
+
+\begin{lstlisting}
+#[tool_router]
+impl<S> LibrisServer<S>
+where
+    S: Store + Send + 'static,
+{
+    #[tool(
+        description = "Get an overview of the library: how many books there are in each state \
+(available, on loan, damaged, lost), how many members, and how many loans are overdue today.",
+        annotations(title = "Library summary", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn library_summary(&self) -> Result<Json<LibrarySummary>, String> {
+        let service = self.lock();
+        let books = service.list_books().map_err(|e| e.to_string())?;
+        // ... count books by status, members, overdue loans
+    }
+}
+\end{lstlisting}
+
+`#[tool]`, `#[tool_router]` and `#[tool_handler]` are \term{procedural macros}: Rust functions
+that run at compile time, read your code, and write more code. Here they generate the list of
+tools, the dispatch from a tool name to its function, and the `ServerHandler` methods that answer
+`tools/list` and `tools/call`. What is left to write by hand is the server's identity:
+
+\begin{lstlisting}
+#[tool_handler]
+impl<S> ServerHandler for LibrisServer<S>
+where
+    S: Store + Send + 'static,
+{
+    fn get_info(&self) -> ServerConfig {
+        // `from_build_env` would name the SDK itself ("rmcp"), so set ours.
+        let mut info = Implementation::from_build_env();
+        info.name = "libris".to_string();
+        info.version = env!("CARGO_PKG_VERSION").to_string();
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(info)
+            .with_instructions(INSTRUCTIONS)
+    }
+}
+\end{lstlisting}
+
+\subsubsection{Schemas from types}
+The agent needs to know what arguments a tool takes. `schemars` derives a JSON schema from a Rust
+type, and the `///` comments on its fields become the schema's descriptions, which is the text
+the model reads:
+
+\begin{lstlisting}
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SearchBooks {
+    /// Text to look for in titles and authors, ignoring case. Leave out to
+    /// match every book.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Only books in this state.
+    #[serde(default)]
+    pub status: Option<Status>,
+    /// Return at most this many books (default 25, at most 100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+\end{lstlisting}
+
+\begin{why}
+One type is the argument parser, the validation and the documentation at once, so they cannot
+drift apart. If the struct gains a field, the schema the agent sees gains it too. And the server
+is generic over `S: Store`, like the web server, so it runs on the same storage as everything else.
+\end{why}
+
+\begin{without}
+Hand-written JSON schemas next to hand-written parsing code agree on the day they are written and
+disagree a month later. The model then sends arguments the server rejects, or omits ones it needs,
+and nobody notices until a conversation goes wrong.
+\end{without}
+
+\begin{compare}
+A procedural macro is like a Python decorator that runs at build time instead of at import time,
+and whose output is checked by the compiler. C++ has nothing comparable built in; the closest are
+code generators run by the build system.
+\end{compare}
+
+\begin{note}[Why stdio first]
+Stdio needs no network port, so nothing listens for strangers and no authentication is needed:
+whoever can start the process can already read the database file. MCP over HTTP waits until
+Chapter 6 adds accounts and tokens.
+\end{note}
+
+% ============================================================================
+\lesson{28}{Read-only tools shaped for a model}{tools shaped for a model, structured output, tool errors vs protocol errors}{feat(cli): add read-only MCP tools for books, loans and members}
+
+Four read tools joined `library_summary`: `search_books`, `get_book`, `list_loans` and
+`list_members`. The important design decision is \emph{what they return}.
+
+\subsubsection{Views, not tables}
+The web API returns one list per entity, and the browser joins them. A model should not have to.
+Every call costs time and context, and every join it does by hand is a chance to mix up IDs. So
+the results in `src/mcp/views.rs` carry the related facts already joined in:
+
+\begin{lstlisting}
+/// Who has a book right now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Borrower {
+    pub member_id: u32,
+    pub name: String,
+    pub loan_id: u32,
+    /// When the book must be back (YYYY-MM-DD).
+    pub due_date: NaiveDate,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BookView {
+    pub id: u32,
+    pub title: String,
+    // ... author, year, pages
+    pub status: Status,
+    /// Present only while the book is on loan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub borrower: Option<Borrower>,
+}
+\end{lstlisting}
+
+A book comes with who has it and when it is due, so \enquote{who has Dune?} is one call. A loan
+comes with the book's title, the member's name and its days overdue. The views are built from the
+service's own answers (\enquote{overdue} is asked of `overdue_loans`, never recomputed), so the rules
+stay in one place.
+
+\subsubsection{Structured output}
+Each tool returns `Json<T>`. The SDK then sends the result twice: as text in `content`, for older
+clients, and as `structuredContent`, typed JSON that matches an output schema the agent saw in
+`tools/list`.
+
+\subsubsection{Lists with a limit}
+A library can hold thousands of books, and a model's context is finite. List tools return a
+`total` plus at most `limit` items:
+
+\begin{lstlisting}
+/// Most results a list tool returns when the caller doesn't say.
+const DEFAULT_LIMIT: usize = 25;
+/// Most results a list tool ever returns, to protect the model's context.
+const MAX_LIMIT: usize = 100;
+
+/// The requested list size, defaulted and capped.
+fn clamp_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+\end{lstlisting}
+
+\subsubsection{Two kinds of failure}
+MCP separates them, and Libris uses both on purpose:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+\textbf{Kind} & \textbf{Example} & \textbf{What the agent sees}\\
+\midrule
+Tool error & book 9 not found; \texttt{status: "banana"} & a normal result with
+\texttt{"isError": true} and a message the model reads and can act on\\
+Protocol error & an unknown tool name & a JSON-RPC \texttt{error}: the request itself was invalid\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+That is why the tools return `Result<Json<T>, String>`: an `Err(String)` becomes a tool error.
+A test sends a bad status and checks that the reply lists the valid values, so the model can
+correct itself and call again:
+
+\begin{lstlisting}
+let result = &reply["result"];
+assert_eq!(result["isError"], true);
+let message = result["content"][0]["text"].as_str().unwrap();
+assert!(message.contains("expected one of `available`, `borrowed`, `damaged`, `lost`"));
+\end{lstlisting}
+
+\begin{why}
+A refusal is information, not a crash. \enquote{book 1 is still on loan} tells the model what to do
+next (return it first), and the model can explain it to the user in its own words.
+\end{why}
+
+\begin{without}
+Returning one table per entity forces the model into several calls and manual joins. Returning
+every row fills its context with data it does not need. And turning rule refusals into protocol
+errors makes them look like bugs, so the model gives up instead of recovering.
+\end{without}
+
+\begin{note}[Tested over the wire]
+The MCP tests do not call the Rust functions directly. A `Wire` helper speaks raw,
+newline-delimited JSON-RPC to the server through an in-memory pipe (`tokio::io::duplex`),
+exactly as an agent app does over stdin and stdout.
+\end{note}
+
+% ============================================================================
+\lesson{29}{Write tools with effect hints}{annotations, destructive vs reversible, closures}{feat(cli): add MCP write tools with effect hints}
+
+Eight write tools followed: `add_book`, `add_member`, `lend_book`, `return_loan`,
+`mark_book_damaged`, `repair_book`, `mark_book_lost` and `remove_book`. Each calls one
+`LibraryService` method, which enforces every rule; a refusal comes back as a tool error with the
+service's own reason.
+
+\subsubsection{Annotations: telling the agent what a tool does}
+MCP lets a tool describe its effects with four hints. Agent apps use them to decide what needs the
+user's confirmation:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Hint} & \textbf{Default} & \textbf{Meaning}\\
+\midrule
+\texttt{read\_only\_hint} & false & the tool changes nothing\\
+\texttt{destructive\_hint} & true & a change cannot be undone (only meaningful when not read-only)\\
+\texttt{idempotent\_hint} & false & calling it twice has the same effect as once\\
+\texttt{open\_world\_hint} & true & it reaches outside systems (the web, other services)\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The defaults assume the worst, so Libris states every hint explicitly. Repairing a book is a
+change, but a reversible one; marking it lost is final:
+
+\begin{lstlisting}
+#[tool(
+    description = "Repair a damaged book, making it available again.",
+    annotations(
+        title = "Repair book",
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    )
+)]
+async fn repair_book(&self, Parameters(args): Parameters<BookRef>)
+    -> Result<Json<BookView>, String> {
+    self.change_book(args.book_id, |s, id| s.repair_book(id))
+}
+
+#[tool(
+    description = "Mark a book as lost. This cannot be undone: confirm with the user first. A \
+book on loan must be returned first.",
+    annotations(
+        title = "Mark book lost",
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = true,
+        open_world_hint = false
+    )
+)]
+async fn mark_book_lost(&self, Parameters(args): Parameters<BookRef>)
+    -> Result<Json<BookView>, String> {
+    self.change_book(args.book_id, |s, id| s.mark_book_lost(id))
+}
+\end{lstlisting}
+
+The destructive tools also say \enquote{confirm with the user first} in their description, and the
+server's `INSTRUCTIONS` repeat it. Hints are for the app; the description is for the model; both
+point the same way.
+
+\subsubsection{One helper, three tools}
+Damaged, repaired and lost share the same steps: lock, change, read back the book as it now is.
+The change is passed as a closure, the same idea as `change_book` in the service (Lesson 18):
+
+\begin{lstlisting}
+/// Runs one change on a book through the service, then returns the book
+/// as it is now. Shared by the damaged, repair and lost tools.
+fn change_book(
+    &self,
+    book_id: u32,
+    change: impl FnOnce(&mut LibraryService<S>, BookId) -> Result<(), libris::LibrisError>,
+) -> Result<Json<BookView>, String> {
+    let mut service = self.lock();
+    let id = BookId(book_id);
+    change(&mut service, id).map_err(|e| e.to_string())?;
+    let book = service.get_book(id).map_err(|e| e.to_string())?;
+    Ok(Json(book_view(&service, &book)?))
+}
+\end{lstlisting}
+
+Write tools return the result of the change (the book with its new status, the new loan with its
+due date), so the model can confirm what happened without another call.
+
+\begin{why}
+An agent acts on your behalf, sometimes quickly and on a misunderstanding. Honest hints let the app
+run harmless tools freely and stop to ask before the irreversible ones. The rules themselves stay
+in the service: the hints only change who is asked, never what is allowed.
+\end{why}
+
+\begin{without}
+Left at the defaults, every tool looks destructive and open-world, so the app either asks about
+everything (and the user learns to click \enquote{allow} without reading) or the hints get ignored.
+Marking `mark_book_lost` as harmless would let an agent lose books without asking.
+\end{without}
+
+% ============================================================================
+\lesson{30}{Connecting a real agent}{claude mcp add, end-to-end check, release v1.3.0}{docs: document the MCP server and mark lessons 27-30 as done}
+
+The last lesson connected a real agent and used it in plain language:
+
+\begin{lstlisting}[style=plain,language={}]
+cargo build
+claude mcp add libris -- "$PWD/target/debug/libris" --data-dir "$PWD/data" mcp
+claude mcp list            # libris: ... Connected
+\end{lstlisting}
+
+Everything after \texttt{--} is the command the agent app runs to start the server. Then a question
+such as \enquote{What's overdue, and who should I chase first?} leads the agent to call
+`list_loans` with \texttt{which: "overdue"} and answer from the joined views, while \enquote{Lend
+Dune to Alice} becomes `search_books`, `list_members` and `lend_book`.
+
+Two details from this lesson:
+
+\begin{itemize}
+  \item Absolute paths. The agent app starts the server from its own working directory, so a
+    relative \texttt{data} would point somewhere else.
+  \item The server's name and version. `Implementation::from_build_env()` reports the SDK's name,
+    so `get_info` sets \texttt{libris} and the crate version itself (Lesson 27).
+\end{itemize}
+
+The chapter closed with the README section on MCP and the \texttt{v1.3.0} release.
+
+\begin{exercise}
+Ask the agent to mark a book lost and watch it ask for confirmation first. Then ask it to repair a
+book that is not damaged: read the tool error in the agent's log, and see how the model explains the
+refusal. Finally, run `libris mcp` by hand and type an \texttt{initialize} request on stdin to see
+the raw protocol.
+\end{exercise}

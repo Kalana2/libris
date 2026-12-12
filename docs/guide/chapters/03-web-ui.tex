@@ -1,0 +1,574 @@
+\chapter{A web UI}
+
+Chapter 2 gave Libris an HTTP API. These seven lessons put a browser interface on top of it:
+a React + TypeScript app in `web/`, styled after a Figma design, that talks only to the API. The
+lessons are about the front end, but the theme is the same as everywhere else in Libris: the
+rules stay in the Rust service, and every other layer only translates. By the end, one
+`libris serve` binary serves both the API and the built UI.
+
+% ============================================================================
+\lesson{20}{Front end scaffold and design tokens}{Vite, React, TypeScript types vs Rust types, Tailwind tokens, JSX}{feat(web): scaffold React front end with Figma design tokens}
+
+The front end is a separate project in `web/` with its own tooling:
+
+\begin{itemize}
+  \item \term{Vite} is the dev server and bundler: it serves the app with instant reload during
+    development and packs it into a few static files for production.
+  \item \term{React} builds the page from components: functions that return what the screen
+    should look like.
+  \item \term{TypeScript} adds static types to JavaScript, checked by `tsc`.
+  \item \term{Tailwind CSS} styles elements with small utility classes (`px-2`, `text-xs`).
+\end{itemize}
+
+During development the Rust API runs on port 3000 and Vite on 5173. Vite forwards every
+\texttt{/api} request to Rust, so the browser only ever talks to one origin:
+
+\begin{lstlisting}[language=TypeScript]
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  server: {
+    // In development the Rust API runs on :3000 (`libris serve`). Proxying
+    // /api through Vite means the browser only ever talks to one origin.
+    proxy: {
+      '/api': 'http://127.0.0.1:3000',
+    },
+  },
+  // ...
+})
+\end{lstlisting}
+
+\subsubsection{Types that mirror the Rust DTOs}
+The API's JSON shapes are written down once more, in TypeScript, in `web/src/api/types.ts`:
+
+\begin{lstlisting}[language=TypeScript]
+/** A book's state, as `status_name()` in `dto.rs` spells it. */
+export type BookStatus = 'available' | 'borrowed' | 'lost' | 'damaged'
+
+/** `LoanDto`. Dates are ISO strings such as "2026-01-15". */
+export interface Loan {
+  id: number
+  book_id: number
+  member_id: number
+  loan_date: string
+  due_date: string
+  return_date: string | null
+}
+\end{lstlisting}
+
+`'available' | 'borrowed' | ...` is a \term{union of string literals}: the closest TypeScript
+gets to a Rust enum without data. `string | null` plays the role of `Option<NaiveDate>`.
+
+\begin{compare}[TypeScript types and Rust types]
+TypeScript types exist only while compiling: they are erased, and the running JavaScript has no
+idea a `Loan` should have a `due_date`. Rust types are checked at compile time \emph{and} shape the
+data at run time (serde refuses a body with the wrong fields). So the TypeScript side trusts the
+server's JSON, and the Rust side never trusts anybody's. TypeScript is also \term{structural}: any
+object with the right fields \emph{is} a `Loan`. Rust is \term{nominal}: a `BookId` is not a
+`MemberId` even though both wrap a `u32`.
+\end{compare}
+
+\subsubsection{Design tokens}
+Colours come from the Figma design as CSS variables, one set for light and one for dark mode.
+Components never use a raw colour, only a token:
+
+\begin{lstlisting}[style=plain,language={}]
+:root {
+  --bg-surface: #ffffff;
+  --text-primary: #09090b;
+  --accent-primary: #4f46e5;
+  /* ... */
+}
+
+@theme inline {
+  --color-surface: var(--bg-surface);
+  --color-fg: var(--text-primary);
+  --color-accent: var(--accent-primary);
+  /* ... */
+}
+\end{lstlisting}
+
+The `@theme` block turns each token into Tailwind classes (`bg-surface`, `text-fg`,
+`text-accent`). Dark mode redefines the variables under a `dark` class, and every component
+follows without a single change.
+
+\subsubsection{JSX}
+A component is a function returning \term{JSX}, HTML-like syntax inside TypeScript:
+
+\begin{lstlisting}[language=TypeScript]
+// `Record<BadgeStatus, ...>` must have a key for every status, so adding a
+// status to the union is a compile error here until it gets a style: the
+// TypeScript version of an exhaustive `match`.
+const STYLES: Record<BadgeStatus, { label: string; className: string }> = {
+  available: { label: 'Available', className: 'bg-success-bg text-success' },
+  borrowed: { label: 'Borrowed', className: 'bg-accent-subtle text-accent-fg' },
+  // ...
+}
+
+export function StatusBadge({ status }: { status: BadgeStatus }) {
+  const { label, className } = STYLES[status]
+  return (
+    <span className={`inline-flex ... ${className}`}>
+      <span aria-hidden className="size-1.5 rounded-full bg-current" />
+      {label}
+    </span>
+  )
+}
+\end{lstlisting}
+
+\begin{why}
+Tokens make the theme a single set of values. Changing the accent colour, or adding dark mode,
+is an edit to one file instead of a search through every component. The `Record` trick brings
+the exhaustiveness habit from Rust into TypeScript, so a new book status cannot ship without a
+badge.
+\end{why}
+
+\begin{without}
+Without the proxy, the browser would call a different port and need CORS on every request.
+Without tokens, \texttt{\#4f46e5} would be copied into dozens of class names, and dark mode would
+mean finding and changing every one.
+\end{without}
+
+% ============================================================================
+\lesson{21}{API client and app shell}{fetch, Promise vs futures, ApiError, TanStack Query, routing}{feat(web): add typed API client and app shell with routing}
+
+Every call to the server goes through one function, `request`. It either returns the parsed
+JSON or throws an `ApiError`, so the rest of the app handles failure in one way:
+
+\begin{lstlisting}[language=TypeScript]
+export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`/api${path}`, {
+      method,
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  } catch {
+    throw new ApiError(0, 'network_error', 'Cannot reach the Libris server.')
+  }
+  // ...
+  const data: unknown = await response.json().catch(() => null)
+  if (!response.ok) {
+    if (isErrorBody(data)) {
+      throw new ApiError(response.status, data.error, data.message)
+    }
+    // ...
+  }
+  return data as T
+}
+\end{lstlisting}
+
+`ApiError` carries the server's stable `code` (\texttt{"book\_not\_found"}), the same field Lesson
+16 designed for exactly this client. Each endpoint is then one line:
+
+\begin{lstlisting}[language=TypeScript]
+export const api = {
+  books: (q?: string) => request<Book[]>('GET', `/books${query({ q })}`),
+  lend: (loan: NewLoan) => request<Loan>('POST', '/loans', loan),
+  returnLoan: (id: number, date?: string) =>
+    request<Loan>('POST', `/loans/${id}/return`, date ? { date } : {}),
+  // ...
+}
+\end{lstlisting}
+
+\begin{compare}[Promise and Rust futures]
+A JavaScript `Promise` starts running the moment it is created; `await` only waits for a result
+already on its way. A Rust future (Lesson 14) does nothing until it is awaited or spawned. And
+JavaScript has exactly one event loop built in, while Rust picks its runtime (tokio). The
+`try`/`catch` around `fetch` is the TypeScript counterpart of matching on a `Result`, except that
+the type system does not force you to write it.
+\end{compare}
+
+\subsubsection{TanStack Query: server data as a cache}
+Components do not call `api` directly. They ask a hook, and TanStack Query fetches once, caches
+the answer under a key, and shares it with every component that asks for the same key:
+
+\begin{lstlisting}[language=TypeScript]
+export const keys = {
+  books: (q = '') => ['books', q] as const,
+  members: ['members'] as const,
+  loans: ['loans'] as const,
+  // ...
+}
+
+export function useBooks(q = '') {
+  return useQuery({
+    queryKey: keys.books(q),
+    queryFn: () => api.books(q),
+    // While a new search loads, keep showing the previous results instead of
+    // flashing an empty table.
+    placeholderData: keepPreviousData,
+  })
+}
+\end{lstlisting}
+
+\subsubsection{Routing}
+The pages are one route table, shared by the browser and the tests. `AppShell` (sidebar plus
+header) wraps every page through nested `children`:
+
+\begin{lstlisting}[language=TypeScript]
+export const routes: RouteObject[] = [
+  {
+    path: '/',
+    element: <AppShell />,
+    children: [
+      { index: true, element: <DashboardPage /> },
+      { path: 'books', element: <BooksPage /> },
+      { path: 'loans', element: <LoansPage key="loans" defaultView="open" title="Loans" /> },
+      { path: 'overdue', element: <LoansPage key="overdue" defaultView="overdue" title="Overdue" /> },
+      { path: '*', element: <NotFound /> },
+    ],
+  },
+]
+\end{lstlisting}
+
+\begin{why}
+One request function means one place for headers, JSON parsing and error handling. A shared
+cache means the sidebar counts and the Books page showing the same data make a single request,
+and both update together.
+\end{why}
+
+\begin{without}
+With `fetch` in every component, each would parse errors slightly differently, the same list
+would be downloaded several times per page, and keeping two views of the same data in step
+becomes your problem.
+\end{without}
+
+% ============================================================================
+\lesson{22}{The Books page}{derived data, useMemo, debouncing, state in the URL}{feat(web): add Books page with views, search and borrowers}
+
+The Books page shows tabs (All, Available, On loan, Needs repair, Lost), a search box, and for
+each borrowed book the member who has it. None of this is new data: it is \term{derived} from the
+three lists the API already sends. The derivations are pure functions in `web/src/lib/`:
+
+\begin{lstlisting}[language=TypeScript]
+/** Which book status each view shows. `Record` forces an entry for every view. */
+const VIEW_STATUS: Record<Exclude<ViewId, 'all'>, BookStatus> = {
+  available: 'available',
+  'on-loan': 'borrowed',
+  repair: 'damaged',
+  lost: 'lost',
+}
+
+/** For every book with an open loan, the member who has it. */
+export function borrowerByBook(loans: Loan[], members: Member[]): Map<number, Member> {
+  const memberById = new Map(members.map((m) => [m.id, m]))
+  const result = new Map<number, Member>()
+  for (const loan of loans) {
+    const member = memberById.get(loan.member_id)
+    if (loan.return_date === null && member) result.set(loan.book_id, member)
+  }
+  return result
+}
+\end{lstlisting}
+
+The page recomputes them only when their inputs change, with `useMemo`:
+
+\begin{lstlisting}[language=TypeScript]
+const all = useMemo(() => books.data ?? [], [books.data])
+const counts = useMemo(() => countByView(all), [all])
+const rows = useMemo(() => all.filter((book) => inView(book, view)), [all, view])
+\end{lstlisting}
+
+\subsubsection{Debouncing the search}
+Typing \enquote{dune} should send one request, not four. `useDebouncedValue` follows a value
+250 ms behind:
+
+\begin{lstlisting}[language=TypeScript]
+export function useDebouncedValue<T>(value: T, delay = 250): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delay)
+    // Runs before the next effect: a new keystroke cancels the pending update.
+    return () => clearTimeout(timer)
+  }, [value, delay])
+  return debounced
+}
+\end{lstlisting}
+
+\subsubsection{State in the URL}
+The current tab and search live in the URL, for example
+\texttt{/books?view=on-loan\&q=dune}, and are read with `useSearchParams`. Unknown values fall back safely, like parsing input in Rust:
+
+\begin{lstlisting}[language=TypeScript]
+/** Reads a view from the URL, falling back to "all" for anything unknown. */
+export function parseView(value: string | null): ViewId {
+  return VIEWS.some((v) => v.id === value) ? (value as ViewId) : 'all'
+}
+\end{lstlisting}
+
+\begin{why}
+Pure helpers can be unit-tested without a browser (they have their own Vitest files). Putting
+view state in the URL means a filtered list can be bookmarked or shared, a reload keeps it, and
+the browser's Back button works the way people expect.
+\end{why}
+
+\begin{without}
+State kept only in component memory is lost on every reload, and a link to \enquote{the books on
+loan} is impossible. Without debouncing, every keystroke is a request, and slow responses can
+arrive out of order and show results for an older search.
+\end{without}
+
+\begin{compare}
+`useMemo` is memoisation, like Python's `functools.lru_cache` keyed on the listed dependencies.
+The important rule: the derivation must be pure, so caching it can never change the answer.
+\end{compare}
+
+% ============================================================================
+\lesson{23}{Book drawer and actions}{mutations, cache invalidation, forms, focus management}{feat(web): add book drawer, condition actions and Add book dialog}
+
+Clicking a book opens a drawer with its details and actions (mark damaged, repair, mark lost,
+remove). Writes go through \term{mutations}. After any successful write, every cached query is
+marked stale and refetched:
+
+\begin{lstlisting}[language=TypeScript]
+function useLibraryMutation<TArgs, TResult>(write: (args: TArgs) => Promise<TResult>) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: write,
+    onSuccess: () => client.invalidateQueries(),
+  })
+}
+
+export const useMarkDamaged = () => useLibraryMutation((id: number) => api.markDamaged(id))
+export const useRepair = () => useLibraryMutation((id: number) => api.repair(id))
+\end{lstlisting}
+
+\begin{note}[A deliberate simplification]
+Refetching everything is simple and always correct. Precise invalidation (refresh only the books
+list after marking a book damaged) saves a few small requests, but a missed key shows stale data.
+For a library this size, correctness wins.
+\end{note}
+
+\subsubsection{Forms that let the server decide}
+The Add book dialog only checks that fields are filled in. The real rules (unique ID, at least
+one page) belong to the server, and its message is shown when it refuses:
+
+\begin{lstlisting}[language=TypeScript]
+async function submit(event: FormEvent) {
+  event.preventDefault()
+  setError(null)
+  try {
+    const book = await add.mutateAsync({
+      id: Number(form.id),
+      title: form.title,
+      // ...
+      pages: Number(form.pages),
+    })
+    toast(`Added ${book.title}`)
+    onAdded(book)
+  } catch (e) {
+    setError(e instanceof Error ? e.message : String(e))
+  }
+}
+\end{lstlisting}
+
+\subsubsection{Focus management}
+Drawers and dialogs share one hook, `useOverlay`. Escape closes only the top overlay (a dialog
+can open over a drawer), focus moves into the overlay when it opens, and goes back to the button
+that opened it when it closes:
+
+\begin{lstlisting}[language=TypeScript]
+useEffect(() => {
+  const token = {}
+  openOverlays.push(token)
+  // ...
+  function onKey(event: KeyboardEvent) {
+    if (event.key === 'Escape' && openOverlays.at(-1) === token) close.current()
+  }
+  document.addEventListener('keydown', onKey)
+  return () => {
+    document.removeEventListener('keydown', onKey)
+    openOverlays.splice(openOverlays.indexOf(token), 1)
+    opener?.focus()
+  }
+}, [panel, opener])
+\end{lstlisting}
+
+The cleanup function returned from `useEffect` is React's counterpart of Rust's `Drop`: it runs
+when the overlay goes away, so the listener is always removed and focus always restored.
+
+\begin{why}
+Duplicating the server's rules in the browser means two copies that drift apart. The browser
+hides impossible actions as a convenience (no \enquote{Repair} on an available book), but the
+server always decides. Focus handling is what makes the app usable from the keyboard and with a
+screen reader.
+\end{why}
+
+\begin{without}
+Without invalidation, the table still shows a book as Available after you lent it. Without focus
+restoration, closing a dialog drops a keyboard user back at the top of the page.
+\end{without}
+
+% ============================================================================
+\lesson{24}{Loans, Members and the Dashboard}{shared table parts, lend/return, pure rendering}{feat(web): add Loans and Overdue pages with lend and return}
+
+Three more pages (Loans with an Overdue variant, Members, and the Dashboard) reuse the same table
+parts, so all tables look and behave alike:
+
+\begin{lstlisting}[language=TypeScript]
+/** A scrolling table with a sticky header row. */
+export function Table({ head, children }: { head: ReactNode; children: ReactNode }) {
+  return (
+    <div className="min-h-0 flex-1 overflow-auto">
+      <table className="w-full border-collapse text-[13px]">
+        <thead className="sticky top-0 z-10 bg-subtle text-xs font-medium text-fg-muted">
+          <tr className="border-b border-line">{head}</tr>
+        </thead>
+        <tbody>{children}</tbody>
+      </table>
+    </div>
+  )
+}
+\end{lstlisting}
+
+\subsubsection{The server decides what \enquote{overdue} means}
+A loan's badge is derived, but \enquote{overdue} is never recomputed in the browser. The page asks
+\texttt{GET /api/loans/overdue} and only looks loans up in that answer:
+
+\begin{lstlisting}[language=TypeScript]
+/** `overdueIds` are the loan IDs the server reported as overdue. */
+export function loanState(loan: Loan, overdueIds: ReadonlySet<number>): LoanState {
+  if (loan.return_date !== null) return 'returned'
+  return overdueIds.has(loan.id) ? 'overdue' : 'borrowed'
+}
+\end{lstlisting}
+
+\subsubsection{Pure rendering}
+React may render a component many times. Rendering must be pure: same props and state, same
+output. So the Dashboard reads the clock once, when the page opens, not in every render:
+
+\begin{lstlisting}[language=TypeScript]
+// Read the clock once, when the page opens. Rendering must be pure: calling
+// `new Date()` during every render could give different answers each time.
+const [now] = useState(() => new Date())
+const today = todayIso(now)
+\end{lstlisting}
+
+\begin{why}
+If the browser computed \enquote{overdue} itself, a time-zone difference or a changed rule in Rust
+would make the web UI and the CLI disagree about the same loan. One rule, one place. The clock
+is read at the edge, as in the CLI and the web handlers, for the same reason the domain takes
+`today` as a parameter (Lesson 5).
+\end{why}
+
+\begin{exercise}
+`compareLoans` in `web/src/lib/loans.ts` sorts open loans first, soonest due first. Write a
+Vitest test for two returned loans and check they come out most recent first.
+\end{exercise}
+
+% ============================================================================
+\lesson{25}{Command palette and bulk actions}{React context, cmdk, multi-select, partial failures}{feat(web): add Cmd+K command palette}
+
+\subsubsection{The command palette}
+Pressing Cmd+K (Ctrl+K) opens a menu to jump to any page, open any book by typing part of its
+title, or start an action. The `cmdk` library does the fuzzy filtering and arrow-key selection;
+the palette reuses `useOverlay` from Lesson 23, and the cached `useBooks` data, so opening it
+costs no request.
+
+The palette can toggle the theme. The theme lives in a \term{React context}, a value any
+component below a provider can read without passing it through every level:
+
+\begin{lstlisting}[language=TypeScript]
+export const ThemeContext = createContext<ThemeState | null>(null)
+
+/** The current theme and a toggle, from the nearest `<ThemeProvider>`. */
+export function useTheme() {
+  const state = useContext(ThemeContext)
+  if (!state) throw new Error('useTheme must be used inside <ThemeProvider>')
+  // ...
+}
+\end{lstlisting}
+
+\subsubsection{Bulk actions and partial failure}
+On the Books page you can select several books and mark them all damaged, lost, or remove them.
+The API works on one book at a time, so this sends one request per book, and some may be refused
+(a book on loan cannot be marked lost). `Promise.allSettled` waits for all of them, successes and
+failures alike:
+
+\begin{lstlisting}[language=TypeScript]
+mutationFn: async ({ action, ids }: { action: BulkAction; ids: number[] }): Promise<BulkResult> => {
+  const outcomes = await Promise.allSettled(ids.map((id) => api[action](id)))
+  const failed = outcomes.flatMap((outcome, i) =>
+    outcome.status === 'rejected'
+      ? [{ id: ids[i], message: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason) }]
+      : [],
+  )
+  return { done: ids.length - failed.length, failed }
+},
+onSettled: () => client.invalidateQueries(),
+\end{lstlisting}
+
+The result tells the user exactly what happened: \enquote{3 marked lost, 1 refused: book 1 is
+still on loan}.
+
+\begin{why}
+`Promise.all` would stop at the first rejection and hide what happened to the rest, even though
+those requests still ran on the server. `allSettled` reports every outcome, and the cache is
+refreshed once at the end (`onSettled`, which runs on success and on failure).
+\end{why}
+
+\begin{compare}
+`allSettled` gives a list of results, each either fulfilled or rejected: that is a
+`Vec<Result<T, E>>` in Rust. `Promise.all` behaves like collecting into `Result<Vec<T>, E>`,
+which stops at the first error. In Python, `asyncio.gather(..., return_exceptions=True)` is the
+`allSettled` version.
+\end{compare}
+
+\begin{without}
+Reporting \enquote{failed} for a bulk action that partly succeeded leaves the user unsure what to
+retry, and retrying everything would act twice on the books that did succeed.
+\end{without}
+
+% ============================================================================
+\lesson{26}{One binary}{nested routers, static files with an index.html fallback}{feat(cli): serve the built web UI from libris serve}
+
+`npm run build` turns the front end into static files in `web/dist`. The last lesson of the
+chapter makes `libris serve` serve them too, so the whole app is one process and one port:
+
+\begin{lstlisting}
+let app = Router::new().nest("/api", api);
+let app = match web_dir {
+    Some(dir) => app.fallback_service(
+        ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))),
+    ),
+    None => app.fallback(handlers::route_not_found),
+};
+app.layer(cors())
+\end{lstlisting}
+
+\begin{itemize}
+  \item `nest("/api", api)` mounts the API router under \texttt{/api}; unknown API URLs still get
+    the JSON 404 from Lesson 19.
+  \item Every other path is a file from `web/dist` if one exists (\texttt{/assets/index-3f2a.js}).
+  \item A path that is not a file, such as \texttt{/books}, gets `index.html`. The browser-side
+    router (Lesson 21) then reads the URL and shows the Books page.
+\end{itemize}
+
+\begin{note}[A bug found on the way]
+The first version used `not_found_service` for the `index.html` fallback. It served the right
+page, but with status 404, which some browsers and tools treat as an error. `.fallback` serves it
+with 200.
+\end{note}
+
+\begin{why}
+A single-page app has one real HTML file; its \enquote{pages} are only URLs that JavaScript
+interprets. Without the fallback, reloading \texttt{/books} would ask the server for a file called
+\texttt{books}, which does not exist. One binary also means one thing to start, one port, and no
+CORS at all in production, because the UI and the API share an origin.
+\end{why}
+
+\begin{without}
+Two servers (a static host and the API) means two processes to run and keep in step, CORS
+configuration in production, and a deep link that breaks on reload unless the static host is
+configured with the same fallback rule.
+\end{without}
+
+The chapter closed with \texttt{v1.2.0}.
+
+\begin{exercise}
+Build the UI (`npm run build` in `web/`), run `cargo run -- serve`, open
+\texttt{http://127.0.0.1:3000/books?view=on-loan}, and reload. Then run `curl -i` on the same URL
+and on \texttt{/api/nope}. Explain why one answers with HTML and status 200 and the other with JSON
+and status 404.
+\end{exercise}

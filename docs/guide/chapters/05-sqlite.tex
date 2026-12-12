@@ -1,0 +1,686 @@
+\chapter{Safer data: transactions and SQLite}
+
+By v1.3 Libris had three front doors (CLI, web UI and API, MCP) over one service, stored in three
+JSON files. Two problems were hiding in that storage. Lending wrote `books.json` and then
+`loans.json` as two separate steps, so a crash or a full disk between them left the files
+disagreeing: a borrowed book with no loan, or a loan for a book still on the shelf. And each
+process loaded the files into memory and rewrote them whole, so two processes (the CLI while
+`serve` runs, or two MCP clients) silently overwrote each other.
+
+These four lessons fix both. They first reshape the storage traits so a real database can
+implement them, then add transactions, then SQLite, and finally switch the whole app over.
+
+% ============================================================================
+\lesson{31}{Owned values}{ownership vs borrowing, when cloning is the right trade-off}{refactor(repo): return owned values from repositories and the service}
+
+Until v1.3 the repository traits returned references into the storage:
+
+\begin{lstlisting}
+fn get(&self, id: BookId) -> Result<&Book, LibrisError>;   // before
+fn list(&self) -> Vec<&Book>;                               // before
+\end{lstlisting}
+
+That works for a `HashMap` in memory: the books live there, and a reference points at one. A
+database has nothing to point at. A row on disk is not a Rust value; reading it \emph{creates} a
+new `Book`, which must be owned by somebody, and that somebody can only be the caller. So the
+traits changed to return owned values:
+
+\begin{lstlisting}
+fn get(&self, id: BookId) -> Result<Book, LibrisError>;    // after
+fn list(&self) -> Vec<Book>;                                // after
+\end{lstlisting}
+
+The in-memory store now clones what it returns (`.get(&id).cloned()`), and the service and every
+caller (CLI, web, MCP) were adjusted. The callers mostly changed from `BookDto::from(book)` to
+`BookDto::from(&book)`: they now own the book and lend a reference to the conversion. Every test
+passed unchanged in behaviour. That is what made it a pure `refactor`.
+
+\begin{why}
+The trait must describe what \emph{every} storage can do, not what the easiest one can do. A
+reference-returning trait silently assumes \enquote{the data is already in memory}, which rules out
+SQLite before a line of it is written. Changing the trait first, while the only implementations
+were in memory and JSON, kept the change small and safe.
+\end{why}
+
+\begin{without}
+`SqliteStore` would be impossible to write: there is no long-lived `Book` inside a database to
+borrow from, and the borrow checker would refuse every attempt to return a reference to a value
+created inside the function.
+\end{without}
+
+\begin{compare}
+Returning `&Book` is like returning a `const Book*` into a container in C++: fast, but only valid
+while the container is unchanged. Returning `Book` is returning by value. Python always returns
+references to shared objects, which is why a Python caller can accidentally change the cached
+object; an owned copy cannot leak changes back into storage.
+\end{compare}
+
+\begin{note}[Is cloning slow?]
+A `Book` is a few small fields and two short strings. Copying one costs nanoseconds, far less than
+the disk or network round trip that surrounds every real read. Clone when ownership is needed,
+borrow when it is not: here ownership is needed.
+\end{note}
+
+% ============================================================================
+\lesson{32}{Unit of Work}{the Unit of Work pattern, closures, all-or-nothing semantics, failure injection}{refactor(repo): add Store with transactions for all-or-nothing writes}
+
+\subsection{The problem}
+`lend_book` ended like this:
+
+\begin{lstlisting}
+self.books.update(book)?;   // write 1: books.json now says "Borrowed"
+self.loans.add(loan)?;      // write 2: loans.json gets the loan
+\end{lstlisting}
+
+If write 2 failed, write 1 had already happened. Validating everything first only protected
+against \emph{rule} failures, not storage failures. The fix is a \term{transaction}: a group of
+writes that is kept together or thrown away together. The design pattern is called
+\term{Unit of Work}: collect the changes of one use case and commit them as one unit.
+
+\subsection{One store instead of three repositories}
+A transaction must cover books, members and loans, so they have to become one object. But if one
+type implements three traits that all have an `add` method, `store.add(x)` is ambiguous, and Rust
+would force `BookRepository::add(&mut store, x)` everywhere. So the methods got entity-specific
+names (`add_book`, `get_member`, `list_loans`). The three traits stay small and separate, so
+Interface Segregation still holds. A new trait combines them and adds transactions:
+
+\begin{lstlisting}
+/// All the storage the service needs, plus transactions (the Unit of Work
+/// pattern): several writes that succeed or fail together.
+pub trait Store: BookRepository + MemberRepository + LoanRepository {
+    /// Runs `work` as one unit. If it returns `Ok`, every write it made is
+    /// kept. If it returns `Err`, every write it made is undone and the
+    /// error is returned.
+    fn transaction<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, LibrisError>,
+    ) -> Result<T, LibrisError>;
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item `trait Store: A + B + C` is a \term{supertrait}: to be a `Store` you must already be all
+    three repositories.
+  \item The caller passes the work in as a closure, and the store decides what happens around it
+    (snapshot before, commit or roll back after).
+  \item The generic `T` lets the transaction hand back whatever the work returns: `lend_book` gets
+    its `LoanId` back through it.
+\end{itemize}
+
+\begin{compare}
+In Python you would write `with store.transaction():` and let the context manager commit or roll
+back. Rust has no `with`, so a closure fills the same role: the code runs \enquote{inside} the
+transaction, and the store controls the before and after. It is the same idea as C++ RAII, made
+explicit.
+\end{compare}
+
+\subsection{The service}
+`LibraryService<B, M, L>` became `LibraryService<S: Store>`, and every use case that checks and
+then writes runs inside a transaction:
+
+\begin{lstlisting}
+pub fn lend_book(&mut self, book_id: BookId, member_id: MemberId, today: NaiveDate)
+    -> Result<LoanId, LibrisError>
+{
+    self.store.transaction(|store| {
+        store.get_member(member_id)?;
+        // ... due date, next_loan_id(store)?, Loan::new(...)?
+        let mut book = store.get_book(book_id)?;
+        book.lend()?;
+        store.update_book(book)?;
+        store.add_loan(loan)?;      // if this fails, update_book is undone
+        Ok(loan_id)
+    })
+}
+\end{lstlisting}
+
+A borrow-checker detail shaped the helpers. Inside that closure, `self.store` is already borrowed
+mutably by `transaction`, so the closure cannot call `self.ensure_not_on_loan(...)`: that would
+borrow `self` a second time. C++ would compile it and alias; Rust refuses. So the helpers became
+free functions that take the store as a parameter, each asking only for the traits it uses:
+
+\begin{lstlisting}
+fn ensure_not_on_loan<S>(store: &S, id: BookId) -> Result<(), LibrisError>
+where
+    S: BookRepository + LoanRepository,   // members are not needed, so not asked for
+{ /* ... */ }
+\end{lstlisting}
+
+`next_loan_id` moved inside the lend transaction too. That did not matter yet, but in Lesson 34
+two processes share one database, and \enquote{read the highest ID, then insert ID + 1} must not
+interleave.
+
+\subsection{Rollback in memory and in JSON}
+`InMemoryStore` (one struct with three `HashMap`s) derives `Clone`, which makes rollback trivial:
+
+\begin{lstlisting}
+fn transaction<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T, LibrisError>)
+    -> Result<T, LibrisError>
+{
+    let snapshot = self.clone();
+    let result = work(self);
+    if result.is_err() {
+        *self = snapshot;
+    }
+    result
+}
+\end{lstlisting}
+
+Nested transactions work for free: each level keeps its own snapshot.
+
+`JsonStore` keeps an `InMemoryStore` inside plus a `depth` counter of open transactions. Every
+write saves its file only when `depth == 0`; inside a transaction nothing touches the disk, and
+the outermost successful transaction saves all three files once at the end. A failed transaction
+restores the snapshot, and the files were never written.
+
+\begin{note}[An honest limitation]
+That final save still writes three files one after another. A crash \emph{between} those writes
+can still leave them disagreeing. `JsonStore` gives \emph{rollback on error}, not \emph{crash
+atomicity}. Getting both needs a single file that commits atomically, which is exactly what SQLite
+does: the reason for Lesson 33.
+\end{note}
+
+\subsection{Proving it with failure injection}
+How do you prove there is no half-lend? Make the second write fail on purpose. The service tests
+contain a `FailingStore` that wraps an `InMemoryStore` and returns a storage error from one chosen
+write:
+
+\begin{lstlisting}
+impl LoanRepository for FailingStore {
+    fn add_loan(&mut self, loan: Loan) -> Result<(), LibrisError> {
+        self.check(FailOn::AddLoan)?;      // Err(Storage("disk full")) when asked to
+        self.inner.add_loan(loan)
+    }
+    // ...
+}
+
+#[test]
+fn failed_loan_write_leaves_the_book_available() {
+    let mut s = failing_service();
+    s.store.fail_on = Some(FailOn::AddLoan);
+    assert_eq!(
+        s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1)),
+        Err(LibrisError::Storage("disk full".into()))
+    );
+    // The book was updated before the loan write failed; the
+    // transaction undid it.
+    assert!(s.get_book(BookId(1)).unwrap().is_available());
+    assert!(s.loans().unwrap().is_empty());
+}
+\end{lstlisting}
+
+Delete the `self.store.transaction(...)` wrapper from `lend_book` and this test fails. That is how
+you know the test checks what it claims.
+
+\begin{without}
+A full disk at the wrong moment leaves a book marked Borrowed with no loan pointing at it. Nobody
+can ever return it, and nothing reports the problem.
+\end{without}
+
+% ============================================================================
+\lesson{33}{SqliteStore}{Result for reads, SQL, schema and migrations, parameters, BEGIN IMMEDIATE, contract tests}{refactor(repo): let list methods report storage errors; feat(repo): add SqliteStore with migrations and a shared store contract}
+
+This lesson came in two commits. The first fixed a gap in the trait that only a real database
+exposes; the second added the database.
+
+\subsection{Step 1: reads can fail}
+The trait said:
+
+\begin{lstlisting}
+fn list_loans(&self) -> Vec<Loan>;                        // before
+fn list_loans(&self) -> Result<Vec<Loan>, LibrisError>;   // after
+\end{lstlisting}
+
+The old signature promises that reading never fails. For a `HashMap` that is true; for SQLite it
+is not (a locked file, a corrupt page, a full disk). What would `SqliteStore::list_loans` do on an
+error? It could panic (crashing the web or MCP server, and banned by the conventions), or return an
+empty `Vec`. The second is worse, because it gives \emph{wrong answers} silently:
+
+\begin{itemize}
+  \item `next_loan_id` sees no loans and hands out loan ID 1 again, colliding with an existing loan.
+  \item `ensure_not_on_loan` sees no open loans and lets you remove a book that is on loan.
+\end{itemize}
+
+So every list method now returns `Result`, the service passes errors up with `?`, and each front
+door shows the failure in its own way: HTTP 500 with \texttt{storage\_error}, an MCP tool error the
+agent can read, or \texttt{error: ...} and exit code 1 in the CLI. A test makes the point:
+
+\begin{lstlisting}
+#[test]
+fn a_failed_read_is_an_error_not_an_empty_list() {
+    // ... lend book 1, then make list_loans fail
+    // With an empty list, the book would look free of loans and be
+    // removed, and the next loan would get ID 1 again.
+    assert_eq!(s.remove_book(BookId(1)).map(|_| ()), disk_full);
+    assert_eq!(s.loans().map(|_| ()), disk_full);
+    assert!(s.get_book(BookId(1)).is_ok());
+}
+\end{lstlisting}
+
+\begin{compare}
+It is the difference between raising an exception and `except: return []` in Python. Everyone
+knows the second is a bug; Rust makes the choice visible in the function's type. Never \enquote{fix}
+a `Result` higher up with `.unwrap_or_default()`: that only moves the same bug one layer out.
+\end{compare}
+
+\subsection{Step 2: the dependency}
+\begin{lstlisting}[style=plain,language={}]
+rusqlite = { version = "0.44.0", features = ["bundled", "chrono"] }
+\end{lstlisting}
+
+\texttt{bundled} compiles SQLite's C source into the binary: there is no system library to
+install, and every machine (yours, CI, the future Docker image) runs the same SQLite.
+\texttt{chrono} lets a `NaiveDate` go in and out of SQL as text like \texttt{'2026-01-15'}.
+
+\subsection{Shared records}
+The record types (`BookRecord`, `MemberRecord`, `LoanRecord`, `StatusRecord`) moved out of
+`json.rs` into a shared, private `records` module. Both disk stores rebuild entities through one
+path (the builder, `Member::new`, `Loan::new`), so a bad SQLite row is rejected exactly like a bad
+JSON record or bad user input. `pub(super)` makes them visible to the `repository` module and its
+children, and nowhere else.
+
+\subsection{The schema and migrations}
+\begin{lstlisting}
+/// The schema, one step per entry. Entry `n` moves the database from
+/// version `n` to `n + 1`; the version is kept in `PRAGMA user_version`.
+///
+/// Never edit a step once it is released: databases out there already ran
+/// it. Change the schema by adding a new step at the end.
+const MIGRATIONS: &[&str] = &[
+    // 1: books, members and loans.
+    "CREATE TABLE books (
+        id     INTEGER PRIMARY KEY,
+        title  TEXT    NOT NULL,
+        author TEXT    NOT NULL,
+        year   INTEGER NOT NULL,
+        pages  INTEGER NOT NULL CHECK (pages >= 1),
+        status TEXT    NOT NULL
+               CHECK (status IN ('available', 'borrowed', 'lost', 'damaged'))
+    ) STRICT;
+    -- members ...
+    CREATE TABLE loans (
+        -- ...
+        due_date    TEXT    NOT NULL CHECK (due_date >= loan_date),
+        return_date TEXT             CHECK (return_date >= loan_date)
+    ) STRICT;",
+    // 2: librarian accounts (Lesson 35).
+];
+\end{lstlisting}
+
+SQLite keeps a free integer in the file header, `PRAGMA user_version`. A new file starts at 0. On
+open, `migrate` runs every step after the stored version, inside one transaction, then records the
+new version:
+
+\begin{lstlisting}
+for (version, sql) in (1u32..).zip(MIGRATIONS).skip_while(|(v, _)| *v <= current) {
+    tx.execute_batch(sql).map_err(storage)?;
+    tx.pragma_update(None, "user_version", version)
+        .map_err(storage)?;
+}
+tx.commit().map_err(storage)
+\end{lstlisting}
+
+A failed upgrade leaves the old schema untouched, and a database \emph{newer} than the program is
+refused with a clear message instead of being misread. This is what Django or Alembic migrations
+do, minus the framework, so the whole idea fits on a page.
+
+\begin{itemize}
+  \item `CHECK` constraints are a second line of defence (the domain is the first). They protect the
+    data even from someone editing the file with the `sqlite3` command-line tool.
+  \item `STRICT` tables refuse to store \texttt{'abc'} in an `INTEGER` column, which SQLite would
+    otherwise accept.
+  \item Not every rule fits in SQL (\enquote{an email needs an @}), so rows are still rebuilt through
+    the domain when read.
+\end{itemize}
+
+\begin{note}[No foreign keys, on purpose]
+`remove_book` is allowed once all of a book's loans are returned, and those loans stay as history.
+A `FOREIGN KEY (book_id)` would make SQLite refuse that removal, while the in-memory and JSON stores
+allow it. The service would then behave differently depending on the storage, which breaks
+\term{Liskov Substitution}. The contract test `loans_outlive_a_removed_book` pins this down for
+every store.
+\end{note}
+
+\subsection{Parameters, never pasted strings}
+\begin{lstlisting}
+self.write(
+    "INSERT INTO books (id, title, author, year, pages, status)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    params![r.id, r.title, r.author, r.year, r.pages, r.status],
+)
+\end{lstlisting}
+
+The SQL text and the values travel \emph{separately} to SQLite, so a title such as
+\texttt{Robert'); DROP TABLE books; --} is just a title. The contract test
+`text_is_stored_exactly` stores that exact string (plus `O'Brien` and non-ASCII text) in every
+store. It is the same rule as Python's `cursor.execute(sql, (a, b))` versus an f-string.
+
+Smaller details: `prepare_cached` compiles each SQL string once and reuses it, and
+\texttt{DELETE ... RETURNING} deletes a row and hands it back in one statement, which is exactly
+what `remove_book` must return. The orphan rule from Lesson 16 allows `impl ToSql for StatusRecord`,
+because `StatusRecord` is our own type, so the status column is read and written directly.
+
+\subsection{Errors must look exactly like the other stores'}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}X X@{}}
+\toprule
+\textbf{SQLite says} & \textbf{SqliteStore returns}\\
+\midrule
+no row & \texttt{BookNotFound(id)} and so on\\
+primary-key violation (\texttt{SQLITE\_CONSTRAINT\_PRIMARYKEY}) & \texttt{DuplicateBook(id)} and so on\\
+\texttt{UPDATE} changed 0 rows & \texttt{...NotFound(id)}\\
+anything else & \texttt{Storage(message)}, never \enquote{not found} or \enquote{duplicate}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+{\sloppy A full disk must never read as \enquote{already exists}; the test
+`storage_errors_are_not_reported_as_duplicates` drops the table and checks that the insert error is
+`Storage`.\par}
+
+\subsection{Transactions in SQL}
+\begin{lstlisting}
+let (begin, commit, rollback) = if self.depth == 0 {
+    ("BEGIN IMMEDIATE".to_string(), "COMMIT".to_string(), "ROLLBACK".to_string())
+} else {
+    (
+        format!("SAVEPOINT {savepoint}"),
+        format!("RELEASE {savepoint}"),
+        format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}"),
+    )
+};
+self.conn.execute_batch(&begin).map_err(storage)?;
+self.depth += 1;
+let result = work(self);
+self.depth -= 1;
+// ... COMMIT on Ok, ROLLBACK on Err; a failed COMMIT is rolled back too
+\end{lstlisting}
+
+\begin{itemize}
+  \item The outermost transaction is \texttt{BEGIN IMMEDIATE}: it takes the write lock at the start.
+    Lesson 34 explains why that matters.
+  \item A nested transaction is a \term{savepoint}, a transaction inside a transaction that can be
+    undone on its own, so `a_failed_inner_transaction_keeps_the_outer_writes` passes for SQLite too.
+  \item rusqlite's own `conn.transaction()` helper cannot be used here: it returns a guard that
+    borrows the connection, while the closure also needs `&mut self`, which contains that
+    connection. Writing the \texttt{BEGIN}/\texttt{COMMIT} by hand avoids the double borrow.
+\end{itemize}
+
+With this, atomicity is real. SQLite writes a transaction to a journal first, and after a crash it
+either completes the whole transaction or discards it.
+
+\subsection{One contract, three stores}
+Each rule is written once, as a generic function, and a `macro_rules!` turns the list into a
+`#[test]` per store:
+
+\begin{lstlisting}
+fn loans_outlive_a_removed_book<S: Store>(mut store: S) { /* ... */ }
+
+contract_tests!(in_memory, (super::super::in_memory::InMemoryStore::new(), ()));
+contract_tests!(json, {
+    let dir = tempfile::tempdir().unwrap();
+    let store = super::super::json::JsonStore::open(dir.path()).unwrap();
+    (store, dir)
+});
+contract_tests!(sqlite, (super::super::sqlite::SqliteStore::open_in_memory().unwrap(), ()));
+\end{lstlisting}
+
+The JSON factory returns the `TempDir` alongside the store and the test keeps it alive, so the
+folder is not deleted mid-test. A failure names the rule and the store, for example
+\texttt{repository::contract::sqlite::loans\_outlive\_a\_removed\_book}.
+
+\begin{why}
+This is the Liskov Substitution Principle made executable. If a store passes the 13 rules, the
+service can use it without knowing which store it is. A fourth store (Postgres, say) gets all 13
+rules by adding one line.
+\end{why}
+
+\begin{compare}
+`macro_rules!` is code generation at compile time, like a C preprocessor macro, but it works on
+syntax trees, not text, so it cannot produce a half-statement. In Python you would use
+`pytest.mark.parametrize` over a list of store factories.
+\end{compare}
+
+\begin{exercise}
+Mutation test: temporarily make `SqliteStore::transaction` issue `SELECT 1` instead of
+\texttt{BEGIN}/\texttt{COMMIT}/\texttt{ROLLBACK}. Which contract tests fail, and only for
+`sqlite`? Revert afterwards.
+\end{exercise}
+
+% ============================================================================
+\lesson{34}{Switch to SQLite}{composition root, import and export, processes, locks, WAL, busy\_timeout, BEGIN IMMEDIATE}{feat(repo): store the library in SQLite, with import and export}
+
+\subsection{The composition root}
+Before, `serve`, `mcp` and every CLI command each opened the JSON files themselves. Now one
+function in `main.rs` decides which store the whole app runs on:
+
+\begin{lstlisting}
+/// Opens the library every front door uses. This is the one place that
+/// decides which `Store` the app runs on (the composition root).
+fn open_library(data_dir: &Path) -> Result<LibraryService<SqliteStore>, LibrisError> {
+    let database = database_path(data_dir);
+    // Before v1.4 the library was three JSON files. Point at `import`
+    // instead of silently starting an empty database next to them.
+    if !database.exists() && data_dir.join("books.json").exists() {
+        eprintln!(/* "note: ... libris --data-dir DIR import --from DIR" */);
+    }
+    Ok(LibraryService::new(SqliteStore::open(database)?))
+}
+\end{lstlisting}
+
+`web::serve` and `mcp::serve` now \emph{receive} a service, generic over `S: Store`, and no longer
+know which database they run on. That is Dependency Inversion carried all the way out: switching
+to Postgres one day means editing one function. The hint matters too: without it, an upgraded user
+would see \enquote{no books} and think the library was gone.
+
+\subsection{Import and export: one generic function}
+\begin{lstlisting}
+pub fn copy_all<F, T>(from: &F, to: &mut T) -> Result<Copied, LibrisError>
+where
+    F: BookRepository + MemberRepository + LoanRepository,   // only reads
+    T: Store,                                                // needs transactions
+\end{lstlisting}
+
+{\sloppy `libris import --from DIR` is `copy_all(&json, &mut sqlite)`; `libris export --to DIR` is
+`copy_all(&sqlite, &mut json)`. It copies everything in one transaction, so a half-finished import
+cannot happen, and it refuses a target that already holds a library, because merging two libraries
+would need rules (whose book 7 wins?) Libris does not have. The test
+`import_then_export_gives_back_the_same_files` runs the real binary and checks the exported JSON is
+byte-identical to the original.\par}
+
+\subsection{Several processes, one database, from zero}
+When you run `libris list-books`, the operating system starts a \term{process}: a running program
+with its own private memory. Libris often runs as several at once:
+
+\begin{lstlisting}[style=plain,language={}]
+Terminal 1:   libris serve        <- runs for hours (web UI)
+Terminal 2:   libris lend ...     <- runs for 50 ms, then exits
+Claude Code:  libris mcp          <- runs while the agent is connected
+\end{lstlisting}
+
+Processes do not share memory: in C terms each has its own heap, and a pointer in one means
+nothing in another. The only thing they share is the file on disk. So every question in this
+section is the same question: how do several programs that cannot see each other change one file
+without breaking it?
+
+\subsubsection{The problem without protection}
+The JSON store read the whole file into memory, changed the copy, then rewrote the whole file:
+
+\begin{lstlisting}[style=plain,language={}]
+time  serve (process A)                    CLI (process B)
+ 1    reads books.json: {Dune, Emma}
+ 2                                         reads books.json: {Dune, Emma}
+ 3                                         adds Sapiens, writes {Dune, Emma, Sapiens}
+ 4    adds Hobbit, writes {Dune, Emma, Hobbit}      <- Sapiens is GONE
+\end{lstlisting}
+
+This is a \term{lost update}. Nobody gets an error: B printed \enquote{added Sapiens}, and Sapiens
+silently vanished. And A's copy is \term{stale}: after step 3 the web UI still shows two books until
+`serve` restarts. The test `processes_writing_at_once_lose_nothing` (8 processes add 8 books at
+once) loses most of them with JSON.
+
+\subsubsection{A database file plus a lock}
+SQLite fixes both with two ideas. There is no copy in memory: every `list_books()` runs a fresh
+\texttt{SELECT}, so nothing goes stale (`an_open_store_sees_writes_from_another_process`). And
+changes are small and made under a \term{lock}, an operating-system flag on the file that other
+processes respect. By default, many processes may read at once, only one may write, and while it
+commits nobody may read. That already prevents lost updates. Three practical problems remain, and
+each of the following settings solves one.
+
+\subsubsection{WAL: readers never wait for writers}
+In the default mode SQLite writes changes straight into `libris.db` (keeping old pages in a
+journal), so during a write the file is half old and half new and readers must be locked out. In
+\term{WAL} mode (write-ahead log), writers never touch `libris.db`; they append their changes to a
+side file:
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\small,
+  f/.style={draw=rule,fill=white,rounded corners=2pt,minimum height=8mm,inner xsep=6pt},
+  tx/.style={draw=accent,fill=accentsoft,minimum height=6mm,minimum width=12mm,font=\sffamily\scriptsize}]
+  \node[f,minimum width=34mm] (db) {libris.db};
+  \node[right=3mm of db,align=left,font=\sffamily\scriptsize,color=muted] {last settled state, never half-written};
+  \node[f,below=4mm of db.south west,anchor=north west,minimum width=34mm] (wal) {libris.db-wal};
+  \node[tx,right=3mm of wal] (t1) {tx 41};
+  \node[tx,right=1mm of t1] (t2) {tx 42};
+  \node[tx,right=1mm of t2,fill=white,dashed] (t3) {tx 43};
+  \node[right=2mm of t3,font=\sffamily\scriptsize,color=muted] {appended by a writer};
+  \draw[-{Stealth[length=2mm]},color=accent] ($(t2.south east)+(0,-4mm)$) -- node[below,font=\sffamily\scriptsize]{a reader's snapshot ends here} ($(t1.south west)+(0,-4mm)$);
+\end{tikzpicture}
+\end{center}
+
+A reader notes \enquote{the log ends at transaction 42} and reads `libris.db` plus the log up to
+42: a \term{snapshot}. A writer appending 43 meanwhile does not disturb it. Now and then (and on a
+clean close) a \term{checkpoint} copies the log back into the main file. It works like git: commits
+are appended, and someone reading an old commit is not disturbed by new ones.
+
+\begin{without}
+`serve` requests stall whenever the CLI or MCP writes, and \enquote{database is locked} errors become
+more frequent.
+\end{without}
+
+The costs: two extra files (`-wal`, `-shm`) sit next to the database while it is open, so back up
+with a proper command rather than copying `libris.db` alone; WAL does not work on network drives
+(NFS, SMB); and there is still only one writer at a time. WAL frees readers, not writers.
+
+\subsubsection{busy\_timeout: wait instead of failing}
+Even with WAL, a second writer that finds the lock taken fails immediately by default with
+\texttt{SQLITE\_BUSY}: \enquote{database is locked}. `busy_timeout(5 s)` says \enquote{keep retrying for
+up to 5 seconds}. A Libris write takes milliseconds, so the second writer waits a moment and nobody
+notices.
+
+\begin{compare}[In C++ terms]
+`mutex.lock()` blocks until the lock is free; `try_lock()` gives up at once. SQLite defaults to
+`try_lock`; `busy_timeout` turns it into a `lock` with a time limit.
+\end{compare}
+
+Why a limit and not forever? Waiting 5 seconds means something is genuinely stuck, such as a frozen
+process halfway through a transaction. Without a limit, one stuck process would hang every other
+process silently; with one, they fail with a clear error.
+
+\subsubsection{BEGIN IMMEDIATE: take the lock before you look}
+`lend_book` reads the book, checks the rules, then writes. With a plain \texttt{BEGIN} (SQLite calls
+it deferred), the write lock is taken only at the first write:
+
+\begin{lstlisting}[style=plain,language={}]
+time  process A (lend to Alice)        process B (lend to Bob)
+ 1    BEGIN, reads book: Available
+ 2                                     BEGIN, reads book: Available
+ 3    takes write lock, writes, COMMIT
+ 4                                     tries to write, but decided from data
+                                       older than A's commit: SQLITE_BUSY
+\end{lstlisting}
+
+SQLite refuses B, so there is no double lend, but B gets a confusing \enquote{database is locked},
+and waiting does not help: its view is outdated. With \texttt{BEGIN IMMEDIATE} the write lock is
+taken at the start, before reading:
+
+\begin{lstlisting}[style=plain,language={}]
+time  process A                               process B
+ 1    BEGIN IMMEDIATE (gets lock), reads: Available
+ 2                                            BEGIN IMMEDIATE: waits (busy_timeout)
+ 3    writes, COMMIT (releases the lock)
+ 4                                            gets the lock, reads: Borrowed
+ 5                                            domain rule: "book is already borrowed"
+\end{lstlisting}
+
+{\sloppy B now gets the correct, human error from the domain rules. The test
+`only_one_of_two_racing_lends_wins` starts two real processes that lend the same book at the same
+moment and checks that exactly one succeeds. The trade-off: a transaction blocks other writers from
+its very start, which costs nothing when transactions take milliseconds.\par}
+
+\subsubsection{The bug the repeated runs found}
+The first run of the process tests passed. Run 20 more times, 8 failed: some of the 8 processes
+creating a brand-new database got \enquote{database is locked} instantly. Labelling each step showed
+the culprit: switching the journal mode to WAL. SQLite does not call the busy handler for a
+journal-mode change, so `busy_timeout` did not cover it. The fix asks first and retries only the
+one-time switch:
+
+\begin{lstlisting}
+fn use_write_ahead_log(conn: &Connection, path: &Path) -> Result<(), LibrisError> {
+    let started = Instant::now();
+    loop {
+        let mode = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+            .and_then(|mode| {
+                if mode.eq_ignore_ascii_case("wal") {
+                    return Ok(mode);      // already WAL: the usual case
+                }
+                conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
+            });
+        match mode {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => return Err(/* "could not switch ... to WAL mode" */),
+            Err(e) if is_busy(&e) && started.elapsed() < LOCK_WAIT => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(storage(e)),   // a full disk is not retried
+        }
+    }
+}
+\end{lstlisting}
+
+After the fix, 40 of 40 runs passed.
+
+\begin{without}
+Real users would almost never hit it, but CI runs the tests on every push. A test that fails 40\%
+of the time teaches everyone to ignore red CI, and then the real failures get ignored too. A
+concurrency test that passes once proves little: run it many times.
+\end{without}
+
+\subsubsection{Each piece in one table}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{27mm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Piece} & \textbf{Protects against} & \textbf{Without it} & \textbf{Cost}\\
+\midrule
+A database instead of rewriting files & Lost updates, stale copies & Writes silently vanish; \texttt{serve} shows old data & A dependency and SQL\\
+Transactions (32--33) & Half-done changes & A crash leaves a lent book with no loan & Code goes inside \texttt{transaction(...)}\\
+WAL & Readers waiting for writers & The web UI stalls during writes & Extra \texttt{-wal}/\texttt{-shm} files; local disks only\\
+\texttt{busy\_timeout} & Instant failure when writers collide & Random \enquote{database is locked} & Worst case: a 5 s wait, then an error\\
+\texttt{BEGIN IMMEDIATE} & Deciding from outdated data & Racing lends get storage errors & Writers queue from \texttt{BEGIN}\\
+WAL-switch retry & Many processes creating a new file at once & Flaky first start and flaky CI & About 15 lines\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+In one sentence: the file is shared, so SQLite is the referee. WAL lets everyone read freely,
+`busy_timeout` makes writers queue instead of crashing, and \texttt{BEGIN IMMEDIATE} makes each
+writer look only when it is its turn, so every decision is made on current data.
+
+\begin{exercise}
+Check yourself: with WAL, `busy_timeout` and \texttt{BEGIN IMMEDIATE} all in place, what would
+happen if `lend_book` were \emph{not} inside `transaction(...)`, and each write committed on its own?
+
+Answer: lost updates stay fixed, because each statement still changes one row under the lock. But
+the read-then-write race comes back: two processes could both read \enquote{Available} before either
+writes, because nothing holds the lock across the read and the write. And a crash between the two
+writes could again leave a borrowed book with no loan.
+\end{exercise}
+
+\begin{exercise}
+Add `libris backup --to FILE` using SQLite's \texttt{VACUUM INTO ?1}, with the path as a parameter.
+Why is it safer than copying `libris.db` while `serve` is running? (Hint: what is in
+`libris.db-wal` at that moment?)
+\end{exercise}
