@@ -10,11 +10,12 @@
 
 use chrono::NaiveDate;
 
-use super::Store;
+use super::{Store, UserRepository};
 use crate::domain::book::{Book, BookId, BookStatus};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::user::{User, Username};
 
 fn book(id: u32) -> Book {
     Book::builder()
@@ -331,3 +332,84 @@ contract_tests!(
         ()
     )
 );
+
+// ---------------------------------------------------------------------------
+// The account contract, for stores that implement `UserRepository`.
+// ---------------------------------------------------------------------------
+
+fn name(text: &str) -> Username {
+    Username::new(text).unwrap()
+}
+
+fn user(text: &str) -> User {
+    User::new(name(text), format!("$argon2id$v=19$fake-hash-of-{text}"))
+}
+
+fn users_can_be_added_read_and_listed_by_name<U: UserRepository>(mut users: U) {
+    users.add_user(user("carol")).unwrap();
+    users.add_user(user("alice")).unwrap();
+    assert_eq!(users.get_user(&name("alice")).unwrap(), user("alice"));
+    let names: Vec<String> = users
+        .list_users()
+        .unwrap()
+        .iter()
+        .map(|u| u.name().to_string())
+        .collect();
+    assert_eq!(names, vec!["alice", "carol"]);
+}
+
+fn a_taken_username_is_a_duplicate<U: UserRepository>(mut users: U) {
+    users.add_user(user("alice")).unwrap();
+    assert_eq!(
+        users.add_user(user("alice")),
+        Err(LibrisError::DuplicateUser(name("alice")))
+    );
+}
+
+fn unknown_users_are_not_found<U: UserRepository>(mut users: U) {
+    let missing = Err(LibrisError::UserNotFound(name("nobody")));
+    assert_eq!(users.get_user(&name("nobody")), missing);
+    assert_eq!(users.remove_user(&name("nobody")), missing);
+}
+
+fn a_removed_user_is_gone<U: UserRepository>(mut users: U) {
+    users.add_user(user("alice")).unwrap();
+    assert_eq!(users.remove_user(&name("alice")).unwrap(), user("alice"));
+    assert!(users.list_users().unwrap().is_empty());
+}
+
+macro_rules! user_contract_tests {
+    ($store:ident, $open:expr) => {
+        mod $store {
+            #[test]
+            fn users_can_be_added_read_and_listed_by_name() {
+                super::users_can_be_added_read_and_listed_by_name($open);
+            }
+            #[test]
+            fn a_taken_username_is_a_duplicate() {
+                super::a_taken_username_is_a_duplicate($open);
+            }
+            #[test]
+            fn unknown_users_are_not_found() {
+                super::unknown_users_are_not_found($open);
+            }
+            #[test]
+            fn a_removed_user_is_gone() {
+                super::a_removed_user_is_gone($open);
+            }
+        }
+    };
+}
+
+mod users {
+    use super::*;
+
+    user_contract_tests!(
+        in_memory,
+        crate::repository::in_memory::InMemoryStore::new()
+    );
+    user_contract_tests!(
+        sqlite,
+        crate::repository::sqlite::SqliteStore::open_in_memory().unwrap()
+    );
+}

@@ -46,8 +46,31 @@ pub enum TopCommand {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Manage the librarian accounts that may sign in
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
     #[command(flatten)]
     Library(Command),
+}
+
+/// `libris user ...`: librarian accounts.
+#[derive(Debug, Subcommand)]
+pub enum UserCommand {
+    /// Create an account. Asks for the password twice, without showing it.
+    Add {
+        /// Sign-in name: 3 to 32 of a-z, 0-9, '.', '_', '-', starting with a letter
+        name: String,
+        /// Read the password from the first line of standard input instead
+        /// of asking (for scripts). Never put a password in the command line.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// List the accounts
+    List,
+    /// Delete an account
+    Remove { name: String },
 }
 
 /// Everything the CLI can do with the library.
@@ -146,8 +169,37 @@ mod tests {
             TopCommand::Serve { .. }
             | TopCommand::Mcp
             | TopCommand::Import { .. }
-            | TopCommand::Export { .. } => panic!("expected a library command"),
+            | TopCommand::Export { .. }
+            | TopCommand::User { .. } => panic!("expected a library command"),
         }
+    }
+
+    #[test]
+    fn parses_user_commands() {
+        let cli = Cli::try_parse_from(["libris", "user", "add", "alice"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::User { command: UserCommand::Add { name, password_stdin: false } }
+                if name == "alice"
+        ));
+        let cli =
+            Cli::try_parse_from(["libris", "user", "add", "bob", "--password-stdin"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::User {
+                command: UserCommand::Add {
+                    password_stdin: true,
+                    ..
+                }
+            }
+        ));
+        let cli = Cli::try_parse_from(["libris", "user", "remove", "bob"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::User { command: UserCommand::Remove { name } } if name == "bob"
+        ));
+        // A password is never a command-line argument.
+        assert!(Cli::try_parse_from(["libris", "user", "add", "bob", "--password", "x"]).is_err());
     }
 
     #[test]

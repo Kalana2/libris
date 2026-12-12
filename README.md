@@ -34,6 +34,7 @@ cargo run -- return --loan 1
 | `serve` | Start the HTTP API and the web UI (see below) |
 | `mcp` | Serve the library to an AI agent over MCP (see below) |
 | `import --from <DIR>`, `export --to <DIR>` | Move a library between JSON files and the database (see below) |
+| `user add <NAME>`, `user list`, `user remove <NAME>` | Manage librarian accounts (see below) |
 
 Run `cargo run -- --help` for the options of each command.
 
@@ -65,6 +66,24 @@ by hand (into a directory with no library yet):
 ```bash
 libris --data-dir data export --to backup-2026-12-11
 ```
+
+### Librarian accounts
+
+```bash
+libris user add alice          # asks for the password twice, without showing it
+libris user list
+libris user remove alice
+printf '%s\n' "$PASSWORD" | libris user add bob --password-stdin   # for scripts
+```
+
+Usernames are 3 to 32 characters (`a-z`, `0-9`, `.`, `_`, `-`, starting with a
+letter) and are not case-sensitive. Passwords need at least 12 characters;
+that is the only rule. Libris stores an Argon2id hash of each password, never
+the password itself. A password is never accepted as a command-line argument,
+because those end up in shell history and in the process list.
+
+Accounts live in the same database as the library, but `import` and `export`
+copy the library only.
 
 ## Web UI
 

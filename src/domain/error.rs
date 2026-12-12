@@ -3,6 +3,7 @@ use thiserror::Error;
 use super::book::BookId;
 use super::loan::LoanId;
 use super::member::MemberId;
+use super::user::Username;
 
 /// Every error Libris can return.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -54,6 +55,25 @@ pub enum LibrisError {
     BookStillBorrowed(BookId),
     #[error("date is out of range")]
     DateOutOfRange,
+
+    // Accounts
+    #[error(
+        "username must be 3 to 32 characters: letters, digits, '.', '_' or '-', \
+         starting with a letter"
+    )]
+    InvalidUsername,
+    #[error("password must be at least 12 characters")]
+    PasswordTooShort,
+    #[error("password must be at most 256 characters")]
+    PasswordTooLong,
+    #[error("user {0} not found")]
+    UserNotFound(Username),
+    #[error("user {0} already exists")]
+    DuplicateUser(Username),
+    /// Deliberately vague: it does not say whether the name or the password
+    /// was wrong, so nobody can use it to find out which usernames exist.
+    #[error("wrong username or password")]
+    InvalidCredentials,
 
     // Storage
     #[error("storage error: {0}")]

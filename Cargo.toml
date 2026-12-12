@@ -4,10 +4,12 @@ version = "1.3.0"
 edition = "2024"
 
 [dependencies]
+argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["macros"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive"] }
 rmcp = { version = "3.13.0", features = ["server", "macros", "transport-io"] }
+rpassword = "7.5.5"
 rusqlite = { version = "0.44.0", features = ["bundled", "chrono"] }
 schemars = "1"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -20,3 +22,12 @@ tower-http = { version = "0.7.1", features = ["cors", "fs"] }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
+
+# Argon2 is slow on purpose, and without optimisation (the default for
+# `cargo build` and `cargo test`) it is many times slower still. Optimise just
+# the hashing crates, so tests and debug builds stay quick.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

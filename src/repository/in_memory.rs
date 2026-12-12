@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
-use super::{BookRepository, LoanRepository, MemberRepository, Store};
+use super::{BookRepository, LoanRepository, MemberRepository, Store, UserRepository};
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::user::{User, Username};
 
 /// Keeps books, members and loans in `HashMap`s in memory. Data is lost
 /// when the program exits.
@@ -16,6 +17,7 @@ pub struct InMemoryStore {
     books: HashMap<BookId, Book>,
     members: HashMap<MemberId, Member>,
     loans: HashMap<LoanId, Loan>,
+    users: HashMap<Username, User>,
 }
 
 impl InMemoryStore {
@@ -136,6 +138,36 @@ impl LoanRepository for InMemoryStore {
         let mut loans: Vec<Loan> = self.loans.values().cloned().collect();
         loans.sort_by_key(|l| l.id().0);
         Ok(loans)
+    }
+}
+
+impl UserRepository for InMemoryStore {
+    fn add_user(&mut self, user: User) -> Result<(), LibrisError> {
+        let name = user.name().clone();
+        if self.users.contains_key(&name) {
+            return Err(LibrisError::DuplicateUser(name));
+        }
+        self.users.insert(name, user);
+        Ok(())
+    }
+
+    fn get_user(&self, name: &Username) -> Result<User, LibrisError> {
+        self.users
+            .get(name)
+            .cloned()
+            .ok_or_else(|| LibrisError::UserNotFound(name.clone()))
+    }
+
+    fn remove_user(&mut self, name: &Username) -> Result<User, LibrisError> {
+        self.users
+            .remove(name)
+            .ok_or_else(|| LibrisError::UserNotFound(name.clone()))
+    }
+
+    fn list_users(&self) -> Result<Vec<User>, LibrisError> {
+        let mut users: Vec<User> = self.users.values().cloned().collect();
+        users.sort_by(|a, b| a.name().cmp(b.name()));
+        Ok(users)
     }
 }
 

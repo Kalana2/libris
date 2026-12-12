@@ -12,11 +12,12 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, ffi, params};
 
 use super::records::{BookRecord, LoanRecord, MemberRecord, StatusRecord};
-use super::{BookRepository, LoanRepository, MemberRepository, Store};
+use super::{BookRepository, LoanRepository, MemberRepository, Store, UserRepository};
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::user::{User, Username};
 
 /// The schema, one step per entry. Entry `n` moves the database from
 /// version `n` to `n + 1`; the version is kept in `PRAGMA user_version`.
@@ -53,6 +54,12 @@ const MIGRATIONS: &[&str] = &[
         loan_date   TEXT    NOT NULL,
         due_date    TEXT    NOT NULL CHECK (due_date >= loan_date),
         return_date TEXT             CHECK (return_date >= loan_date)
+    ) STRICT;",
+    // 2: librarian accounts. Only a hash of each password is stored, never
+    // the password; the check keeps a plain password from slipping in.
+    "CREATE TABLE users (
+        name          TEXT NOT NULL PRIMARY KEY,
+        password_hash TEXT NOT NULL CHECK (password_hash LIKE '$argon2%')
     ) STRICT;",
 ];
 
@@ -441,6 +448,64 @@ impl LoanRepository for SqliteStore {
     }
 }
 
+fn user(row: &Row<'_>) -> rusqlite::Result<(String, String)> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
+/// Rebuilds a user from a row. The name goes through `Username::new`, like
+/// every other stored value goes through the domain's checks.
+fn user_from((name, password_hash): (String, String)) -> Result<User, LibrisError> {
+    Ok(User::new(Username::new(&name)?, password_hash))
+}
+
+impl UserRepository for SqliteStore {
+    fn add_user(&mut self, user: User) -> Result<(), LibrisError> {
+        self.write(
+            "INSERT INTO users (name, password_hash) VALUES (?1, ?2)",
+            params![user.name().as_str(), user.password_hash()],
+        )
+        .map_err(|e| insert_error(e, LibrisError::DuplicateUser(user.name().clone())))?;
+        Ok(())
+    }
+
+    fn get_user(&self, name: &Username) -> Result<User, LibrisError> {
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT name, password_hash FROM users WHERE name = ?1")
+            .map_err(storage)?;
+        let row = statement
+            .query_row([name.as_str()], user)
+            .optional()
+            .map_err(storage)?;
+        row.map(user_from)
+            .transpose()?
+            .ok_or_else(|| LibrisError::UserNotFound(name.clone()))
+    }
+
+    fn remove_user(&mut self, name: &Username) -> Result<User, LibrisError> {
+        let mut statement = self
+            .conn
+            .prepare_cached("DELETE FROM users WHERE name = ?1 RETURNING name, password_hash")
+            .map_err(storage)?;
+        let row = statement
+            .query_row([name.as_str()], user)
+            .optional()
+            .map_err(storage)?;
+        row.map(user_from)
+            .transpose()?
+            .ok_or_else(|| LibrisError::UserNotFound(name.clone()))
+    }
+
+    fn list_users(&self) -> Result<Vec<User>, LibrisError> {
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT name, password_hash FROM users ORDER BY name")
+            .map_err(storage)?;
+        let rows = statement.query_map([], user).map_err(storage)?;
+        rows.map(|row| user_from(row.map_err(storage)?)).collect()
+    }
+}
+
 impl Store for SqliteStore {
     /// The outermost transaction is `BEGIN IMMEDIATE ... COMMIT`: it takes the
     /// write lock at the start, so two processes never both read, then both
@@ -541,6 +606,37 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn a_version_1_database_is_upgraded_and_keeps_its_data() {
+        // A database as v1.4 left it: only the first step run.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("libris.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATIONS.first().unwrap()).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO books VALUES (1, 'Dune', 'Frank Herbert', 1965, 412, 'available')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(version(&store), latest_version());
+        assert_eq!(store.get_book(BookId(1)).unwrap(), book(1));
+        assert!(store.list_users().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_plain_password_cannot_be_stored() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let plain = store.conn.execute(
+            "INSERT INTO users VALUES ('alice', 'correct horse battery staple')",
+            [],
+        );
+        assert!(plain.is_err());
     }
 
     #[test]

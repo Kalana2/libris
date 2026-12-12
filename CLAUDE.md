@@ -55,6 +55,7 @@ This is a **learning** repo. Follow these rules:
 | TanStack Query, React Router, cmdk, lucide-react | Server data, pages, ⌘K palette, icons |
 | `rmcp` + `schemars` | MCP server (official Rust SDK) and JSON schemas for tool inputs and outputs |
 | `rusqlite` (`bundled`, `chrono`) | SQLite storage, with SQLite compiled in (no system library needed) |
+| `argon2`, `rpassword` | Password hashing (Argon2id), and reading a password from the terminal without echo |
 | oxlint, Prettier, Vitest + Testing Library | Lint, format, tests for `web/` |
 
 ### Commands
@@ -167,6 +168,7 @@ libris/
 │   │   ├── book.rs            # BookId, BookStatus, Book, BookBuilder
 │   │   ├── member.rs          # MemberId, Member
 │   │   ├── loan.rs            # LoanId, Loan
+│   │   ├── user.rs            # Username, User (Debug hides the password hash)
 │   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
 │   ├── repository/
 │   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository, Store
@@ -178,7 +180,8 @@ libris/
 │   │   └── contract.rs        # tests every Store must pass, run against each store
 │   ├── service/
 │   │   ├── mod.rs
-│   │   └── library.rs         # LibraryService
+│   │   ├── library.rs         # LibraryService
+│   │   └── accounts.rs        # AccountService: create accounts, hash and check passwords
 │   ├── cli/
 │   │   ├── mod.rs             # clap definitions (Cli, TopCommand, Command)
 │   │   └── commands.rs        # execute(): runs a command and returns the text
@@ -229,7 +232,8 @@ libris/
 │   │   └── json.rs
 │   ├── service/
 │   │   ├── mod.rs
-│   │   └── library.rs         # LibraryService
+│   │   ├── library.rs         # LibraryService
+│   │   └── accounts.rs        # AccountService: create accounts, hash and check passwords
 │   └── cli/
 │       ├── mod.rs
 │       └── commands.rs
@@ -411,6 +415,12 @@ feat(domain): add BookStatus with lend/return rules
 | 32 | Unit of Work | `Store` trait, transactions, rollback, failure injection | ✅ Done |
 | 33 | `SqliteStore` | `rusqlite`, schema and migrations, contract tests | ✅ Done |
 | 34 | Switch to SQLite | import/export, WAL + `busy_timeout`, multi-process tests, release v1.4.0 | ✅ Done |
+| 35 | Librarian accounts | migration 2, Argon2id hashing, salts, timing, `user` CLI | ✅ Done |
+| 36 | Sessions + login API | cookies, `SameSite`, hashed session tokens, axum middleware | Planned |
+| 37 | Web UI login | auth state on the client, redirect on 401 | Planned |
+| 38 | API tokens | bearer tokens, revocation, least privilege | Planned |
+| 39 | MCP over HTTP | streamable HTTP transport behind token auth | Planned |
+| 40 | Audit log (optional) | who did what, written in the same transaction | Planned |
 
 Update the **Status** column as lessons are completed.
 

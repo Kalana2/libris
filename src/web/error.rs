@@ -110,7 +110,9 @@ impl IntoResponse for ApiError {
 fn status(error: &LibrisError) -> StatusCode {
     use LibrisError as E;
     match error {
-        E::BookNotFound(_) | E::MemberNotFound(_) | E::LoanNotFound(_) => StatusCode::NOT_FOUND,
+        E::BookNotFound(_) | E::MemberNotFound(_) | E::LoanNotFound(_) | E::UserNotFound(_) => {
+            StatusCode::NOT_FOUND
+        }
 
         E::DuplicateBook(_)
         | E::DuplicateMember(_)
@@ -121,7 +123,8 @@ fn status(error: &LibrisError) -> StatusCode {
         | E::BookDamaged
         | E::BookNotDamaged
         | E::LoanAlreadyReturned
-        | E::BookStillBorrowed(_) => StatusCode::CONFLICT,
+        | E::BookStillBorrowed(_)
+        | E::DuplicateUser(_) => StatusCode::CONFLICT,
 
         E::EmptyName
         | E::NameTooLong
@@ -130,7 +133,12 @@ fn status(error: &LibrisError) -> StatusCode {
         | E::InvalidPages
         | E::DueBeforeLoan
         | E::ReturnBeforeLoan
-        | E::DateOutOfRange => StatusCode::UNPROCESSABLE_ENTITY,
+        | E::DateOutOfRange
+        | E::InvalidUsername
+        | E::PasswordTooShort
+        | E::PasswordTooLong => StatusCode::UNPROCESSABLE_ENTITY,
+
+        E::InvalidCredentials => StatusCode::UNAUTHORIZED,
 
         E::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -160,6 +168,12 @@ fn code(error: &LibrisError) -> &'static str {
         E::LoanNotFound(_) => "loan_not_found",
         E::BookStillBorrowed(_) => "book_still_borrowed",
         E::DateOutOfRange => "date_out_of_range",
+        E::InvalidUsername => "invalid_username",
+        E::PasswordTooShort => "password_too_short",
+        E::PasswordTooLong => "password_too_long",
+        E::UserNotFound(_) => "user_not_found",
+        E::DuplicateUser(_) => "duplicate_user",
+        E::InvalidCredentials => "invalid_credentials",
         E::Storage(_) => "storage_error",
         E::MissingField(_) => "missing_field",
         E::InvalidPages => "invalid_pages",
@@ -173,6 +187,7 @@ mod tests {
     use libris::domain::book::BookId;
     use libris::domain::loan::LoanId;
     use libris::domain::member::MemberId;
+    use libris::domain::user::Username;
     use serde_json::Value;
     use std::collections::HashSet;
 
@@ -217,6 +232,7 @@ mod tests {
 
     #[test]
     fn every_error_has_its_own_code() {
+        let alice = Username::new("alice").unwrap();
         let all = [
             LibrisError::BookAlreadyBorrowed,
             LibrisError::BookNotBorrowed,
@@ -237,6 +253,12 @@ mod tests {
             LibrisError::LoanNotFound(LoanId(1)),
             LibrisError::BookStillBorrowed(BookId(1)),
             LibrisError::DateOutOfRange,
+            LibrisError::InvalidUsername,
+            LibrisError::PasswordTooShort,
+            LibrisError::PasswordTooLong,
+            LibrisError::UserNotFound(alice.clone()),
+            LibrisError::DuplicateUser(alice),
+            LibrisError::InvalidCredentials,
             LibrisError::Storage(String::new()),
             LibrisError::MissingField("title"),
             LibrisError::InvalidPages,

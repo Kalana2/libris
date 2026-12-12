@@ -10,6 +10,7 @@ use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::user::{User, Username};
 
 /// Storage for books. The service depends on this trait, not on a
 /// concrete implementation.
@@ -70,6 +71,24 @@ pub trait LoanRepository {
 
     /// All loans, ordered by ID.
     fn list_loans(&self) -> Result<Vec<Loan>, LibrisError>;
+}
+
+/// Storage for librarian accounts.
+///
+/// Not part of `Store`: accounts are not library data. Import and export
+/// copy the library only, and a JSON directory has no accounts at all, so
+/// only the stores that can hold accounts implement this.
+pub trait UserRepository {
+    /// Stores a new user. Fails if the name is taken.
+    fn add_user(&mut self, user: User) -> Result<(), LibrisError>;
+
+    fn get_user(&self, name: &Username) -> Result<User, LibrisError>;
+
+    /// Removes and returns the user.
+    fn remove_user(&mut self, name: &Username) -> Result<User, LibrisError>;
+
+    /// All users, ordered by name.
+    fn list_users(&self) -> Result<Vec<User>, LibrisError>;
 }
 
 /// All the storage the service needs, plus transactions (the Unit of Work

@@ -3,14 +3,16 @@ mod mcp;
 mod web;
 
 use std::error::Error;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use cli::{Cli, Command, TopCommand, commands};
+use cli::{Cli, Command, TopCommand, UserCommand, commands};
 use libris::LibrisError;
 use libris::repository::json::JsonStore;
 use libris::repository::sqlite::SqliteStore;
 use libris::repository::transfer::copy_all;
+use libris::service::accounts::AccountService;
 use libris::service::library::LibraryService;
 
 /// The database file inside the data directory.
@@ -78,6 +80,56 @@ fn export(data_dir: &Path, to: &Path) -> Result<String, LibrisError> {
     ))
 }
 
+/// `libris user ...`. Accounts live in the same database as the library.
+fn user(data_dir: &Path, command: UserCommand) -> Result<String, Box<dyn Error>> {
+    let mut accounts = AccountService::new(SqliteStore::open(database_path(data_dir))?);
+    match command {
+        UserCommand::Add {
+            name,
+            password_stdin,
+        } => {
+            let password = if password_stdin {
+                password_from_stdin()?
+            } else {
+                password_from_terminal()?
+            };
+            let name = accounts.add_user(&name, &password)?;
+            Ok(format!("added user {name}"))
+        }
+        UserCommand::List => {
+            let users = accounts.list_users()?;
+            if users.is_empty() {
+                return Ok("no users".to_string());
+            }
+            let names: Vec<String> = users.iter().map(|u| u.name().to_string()).collect();
+            Ok(names.join("\n"))
+        }
+        UserCommand::Remove { name } => {
+            let user = accounts.remove_user(&name)?;
+            Ok(format!("removed user {}", user.name()))
+        }
+    }
+}
+
+/// Asks twice on the terminal, with typing hidden, so the password never
+/// appears on screen, in the shell history or in the process list.
+fn password_from_terminal() -> Result<String, Box<dyn Error>> {
+    let password = rpassword::prompt_password("Password: ")?;
+    let again = rpassword::prompt_password("Password again: ")?;
+    if password != again {
+        return Err("the passwords do not match".into());
+    }
+    Ok(password)
+}
+
+/// The first line of standard input, without its line ending:
+/// `printf '%s\n' "$PW" | libris user add alice --password-stdin`.
+fn password_from_stdin() -> Result<String, Box<dyn Error>> {
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let Cli { data_dir, command } = cli;
     match command {
@@ -89,6 +141,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         TopCommand::Export { to } => {
             println!("{}", export(&data_dir, &to)?);
+            Ok(())
+        }
+        TopCommand::User { command } => {
+            println!("{}", user(&data_dir, command)?);
             Ok(())
         }
         TopCommand::Library(command) => {

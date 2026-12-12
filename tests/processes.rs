@@ -172,3 +172,58 @@ fn old_json_data_gets_a_hint_to_import() {
     assert!(succeeded(&output));
     assert!(String::from_utf8_lossy(&output.stderr).contains("import --from"));
 }
+
+/// Runs `libris user add <name> --password-stdin`, typing `password`.
+fn add_user(dir: &Path, name: &str, password: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_libris"))
+        .arg("--data-dir")
+        .arg(dir)
+        .args(["user", "add", name, "--password-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{password}").unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn accounts_are_managed_from_the_command_line() {
+    let dir = TempDir::new().unwrap();
+    let password = "correct horse battery staple";
+
+    assert!(succeeded(&add_user(dir.path(), "Alice", password)));
+    let duplicate = add_user(dir.path(), "alice", password);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already exists"));
+    let short = add_user(dir.path(), "bob", "hunter2");
+    assert!(!short.status.success());
+    assert!(String::from_utf8_lossy(&short.stderr).contains("at least 12"));
+
+    let listed = run(dir.path(), &["user", "list"]);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "alice");
+
+    assert!(succeeded(&run(dir.path(), &["user", "remove", "alice"])));
+    let listed = run(dir.path(), &["user", "list"]);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "no users");
+}
+
+#[test]
+fn the_password_is_nowhere_in_the_data_directory() {
+    let dir = TempDir::new().unwrap();
+    let password = "a very particular passphrase";
+    assert!(succeeded(&add_user(dir.path(), "alice", password)));
+
+    // Every file Libris left behind: the database and any WAL files.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let found = bytes
+            .windows(password.len())
+            .any(|window| window == password.as_bytes());
+        assert!(!found, "the plain password was written to disk");
+    }
+}
