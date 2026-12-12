@@ -80,6 +80,8 @@ where
     A: UserRepository + SessionRepository + TokenRepository + Send + 'static,
 {
     let state: AppState<S> = Arc::new(Mutex::new(service));
+    // The MCP tools share the web API's service: one library, one lock.
+    let mcp_tools = crate::mcp::http_service(state.clone());
     let auth_state: auth::AuthState<A> = Arc::new(Mutex::new(accounts));
 
     // Open to everyone: whether the server is up, and how to sign in.
@@ -116,12 +118,25 @@ where
         .route("/loans/{id}", get(handlers::get_loan::<S>))
         .route("/loans/{id}/return", post(handlers::return_book::<S>))
         .route_layer(middleware::from_fn_with_state(
-            auth_state,
+            auth_state.clone(),
             auth::require_auth::<A>,
         ))
         .with_state(state);
 
-    let api = public.merge(library).fallback(handlers::route_not_found);
+    // MCP over HTTP (Lesson 39): the same tools as `libris mcp`, for agents
+    // on other machines, behind the same sign-in as the library.
+    let mcp =
+        Router::new()
+            .route_service("/mcp", mcp_tools)
+            .route_layer(middleware::from_fn_with_state(
+                auth_state,
+                auth::require_auth_for_mcp::<A>,
+            ));
+
+    let api = public
+        .merge(library)
+        .merge(mcp)
+        .fallback(handlers::route_not_found);
 
     let app = Router::new().nest("/api", api);
     let app = match web_dir {
@@ -874,5 +889,119 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization}");
             assert_eq!(body["error"], "unauthenticated");
         }
+    }
+
+    // ---------------- MCP over HTTP
+
+    /// Sends one MCP (JSON-RPC) request to `/api/mcp`. `credential` is a
+    /// header to sign in with, such as `("cookie", ...)` or
+    /// `("authorization", "Bearer lbr_...")`; `None` sends none.
+    async fn mcp(
+        app: &TestApp,
+        credential: Option<(&str, &str)>,
+        host: &str,
+        method: &str,
+        params: Value,
+    ) -> (StatusCode, Value) {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut request = Request::post("/api/mcp")
+            .header("host", host)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some((name, value)) = credential {
+            request = request.header(name, value);
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn tool_names(reply: &Value) -> Vec<String> {
+        let mut names: Vec<String> = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn mcp_over_http_needs_a_sign_in() {
+        let app = app();
+        let (status, body) = mcp(&app, None, "localhost", "tools/list", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "unauthenticated");
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_agent_gets_every_tool_on_the_shared_library() {
+        let app = app();
+        let bearer = format!("Bearer {}", app.token);
+        let credential = Some(("authorization", bearer.as_str()));
+
+        let (status, reply) = mcp(&app, credential, "localhost", "tools/list", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tool_names(&reply).len(), 13);
+
+        let call = json!({"name": "mark_book_damaged", "arguments": {"book_id": 2}});
+        let (_, reply) = mcp(&app, credential, "localhost", "tools/call", call).await;
+        assert_eq!(reply["result"]["structuredContent"]["status"], "damaged");
+        // The web API sees the change: MCP and the API share one library.
+        assert_eq!(get(&app, "/api/books/2").await.1["status"], "damaged");
+
+        // A session cookie works too, like on every other API route.
+        let cookie = Some(("cookie", app.cookie.as_str()));
+        let (status, _) = mcp(&app, cookie, "localhost", "tools/list", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_token_sees_and_calls_only_the_read_only_tools() {
+        let app = app();
+        let bearer = format!("Bearer {}", app.read_only_token);
+        let credential = Some(("authorization", bearer.as_str()));
+
+        let (_, reply) = mcp(&app, credential, "localhost", "tools/list", json!({})).await;
+        assert_eq!(
+            tool_names(&reply),
+            [
+                "get_book",
+                "library_summary",
+                "list_loans",
+                "list_members",
+                "search_books"
+            ]
+        );
+
+        let read = json!({"name": "library_summary", "arguments": {}});
+        let (_, reply) = mcp(&app, credential, "localhost", "tools/call", read).await;
+        assert_eq!(reply["result"]["structuredContent"]["books"], 2);
+
+        let write = json!({"name": "mark_book_lost", "arguments": {"book_id": 2}});
+        let (_, reply) = mcp(&app, credential, "localhost", "tools/call", write).await;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+        assert_eq!(get(&app, "/api/books/2").await.1["status"], "available");
+    }
+
+    #[tokio::test]
+    async fn mcp_refuses_requests_for_another_host_name() {
+        // DNS rebinding: a page on evil.example making the browser call a
+        // server on this machine still carries "Host: evil.example".
+        let app = app();
+        let credential = Some(("cookie", app.cookie.as_str()));
+        let (status, _) = mcp(&app, credential, "evil.example", "tools/list", json!({})).await;
+        assert!(status.is_client_error(), "{status}");
     }
 }

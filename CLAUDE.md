@@ -125,7 +125,7 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Store (traits)  →  D
 | `service/` | Use cases that coordinate several entities ("lend book X to member Y") | Print or parse CLI input |
 | `main.rs` / `cli/` | Parse commands, call services, print results | Contain business rules |
 | `src/web/` | HTTP routes, JSON request/response shapes (DTOs), mapping `LibrisError` to status codes, serving the built UI | Contain business rules; be used by `lib.rs` |
-| `src/mcp/` | MCP tools (stdio): argument types, results shaped for a model (`views.rs`), effect hints | Contain business rules; print to stdout (it is the protocol channel) |
+| `src/mcp/` | MCP tools (stdio, and HTTP at `/api/mcp`): argument types, results shaped for a model (`views.rs`), effect hints, read-only filtering | Contain business rules; print to stdout (it is the protocol channel over stdio) |
 | `web/` (front end) | Pages and components that call the HTTP API; derived display data in `web/src/lib/` | Contain business rules: hide impossible actions as a convenience, but let the server decide and show its message |
 
 ### Principles in use
@@ -188,8 +188,8 @@ libris/
 │   ├── cli/
 │   │   ├── mod.rs             # clap definitions (Cli, TopCommand, Command)
 │   │   └── commands.rs        # execute(): runs a command and returns the text
-│   ├── mcp/                   # MCP server (rmcp, stdio), in the binary only
-│   │   ├── mod.rs             # LibrisServer, the tools, serve()
+│   ├── mcp/                   # MCP server (rmcp, stdio and HTTP), in the binary only
+│   │   ├── mod.rs             # LibrisServer, the tools, serve() (stdio), http_service() (/api/mcp)
 │   │   └── views.rs           # tool results shaped for a model (JsonSchema)
 │   └── web/                   # HTTP API (axum), in the binary only
 │       ├── mod.rs             # serve(), router() (/api + the built UI), AppState, CORS
@@ -424,7 +424,7 @@ feat(domain): add BookStatus with lend/return rules
 | 36 | Sessions + login API | cookies, `SameSite`, hashed session tokens, axum middleware | ✅ Done |
 | 37 | Web UI login | auth state on the client, redirect on 401 | ✅ Done |
 | 38 | API tokens | bearer tokens, revocation, least privilege | ✅ Done |
-| 39 | MCP over HTTP | streamable HTTP transport behind token auth | Planned |
+| 39 | MCP over HTTP | streamable HTTP transport behind token auth | ✅ Done |
 | 40 | Audit log (optional) | who did what, written in the same transaction | Planned |
 
 Update the **Status** column as lessons are completed.

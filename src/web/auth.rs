@@ -204,6 +204,26 @@ where
     Ok(next.run(request).await)
 }
 
+/// Middleware in front of `/api/mcp`. Same sign-in as the library routes,
+/// but the read-only rule cannot look at the HTTP method: MCP sends every
+/// call as a POST, reads included. So a read-only token is marked on the
+/// request instead, and the MCP server lets it see and call only the
+/// read-only tools.
+pub async fn require_auth_for_mcp<A>(
+    State(auth): State<AuthState<A>>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError>
+where
+    A: UserRepository + SessionRepository + TokenRepository + Send + 'static,
+{
+    let access = access(&auth, request.headers())?;
+    if access.read_only {
+        request.extensions_mut().insert(crate::mcp::ReadOnlyAccess);
+    }
+    Ok(next.run(request).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

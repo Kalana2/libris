@@ -253,6 +253,25 @@ chase first?"* or *"Lend Dune to Alice."*
 | `mark_book_damaged`, `repair_book` | Change a book's condition | write |
 | `mark_book_lost`, `remove_book` | Cannot be undone | write, **destructive** |
 
+### Over HTTP
+
+`libris serve` also serves the same tools at `/api/mcp` (MCP's streamable
+HTTP transport), so an agent on another machine can use the library. It
+needs an API token, like any other API client:
+
+```bash
+libris token create --user alice --name claude --read-only    # or without --read-only
+claude mcp add --transport http libris http://127.0.0.1:3000/api/mcp \
+  --header "Authorization: Bearer lbr_..."
+```
+
+A read-only token sees and can call only the five read-only tools; a full
+token gets all thirteen. The endpoint is stateless (each request is a
+complete MCP exchange answered with JSON), and it only accepts requests
+addressed to `localhost` or `127.0.0.1` for now, which blocks DNS rebinding
+attacks. Over stdio, `libris mcp` needs no token: whoever can run it already
+has the database file.
+
 Every tool calls the same `LibraryService` as the CLI and the web UI, so the
 same rules apply and a refusal comes back with the same message (for example
 *"book 1 is still on loan"*), which the model reads and can act on. The hints

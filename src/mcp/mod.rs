@@ -7,6 +7,9 @@
 //!
 //! Because stdout *is* the protocol channel, nothing in this module may print
 //! to it. Diagnostics go to stderr, which agent apps show in their logs.
+//!
+//! The same tools are also served over HTTP at `/api/mcp` (Lesson 39), behind
+//! the API's sign-in: see `http_service`.
 
 mod views;
 
@@ -15,16 +18,27 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use axum::http::request::Parts;
 use chrono::NaiveDate;
 use libris::domain::book::{Book, BookId, BookStatus};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
 use libris::repository::Store;
 use libris::service::library::LibraryService;
+use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{Json, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{
+    ErrorData, Json, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -184,8 +198,14 @@ where
     S: Store + Send + 'static,
 {
     pub fn new(service: LibraryService<S>) -> Self {
+        Self::shared(Arc::new(Mutex::new(service)))
+    }
+
+    /// A server over a library that others use too: over HTTP, the MCP
+    /// tools and the web API share one service, as one process.
+    pub fn shared(service: Arc<Mutex<LibraryService<S>>>) -> Self {
         Self {
-            service: Arc::new(Mutex::new(service)),
+            service,
             tool_router: Self::tool_router(),
         }
     }
@@ -663,11 +683,107 @@ with the user first. A book on loan cannot be removed.",
     }
 }
 
+/// Put on an HTTP request by the web layer when it was made with a read-only
+/// API token. Such a request sees, and may call, only the read-only tools.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadOnlyAccess;
+
+/// True if this MCP request came over HTTP with a read-only token. rmcp puts
+/// the HTTP request's `Parts` into the context, so the web layer's marker is
+/// visible here. Over stdio there are no `Parts`: whoever runs the binary
+/// already has the data file, so they get every tool.
+fn is_read_only(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .extensions
+        .get::<Parts>()
+        .is_some_and(|parts| parts.extensions.get::<ReadOnlyAccess>().is_some())
+}
+
+/// Whether a tool may be used: everything, or with a read-only token only
+/// the tools marked `read_only_hint = true` (Lesson 29's annotations).
+fn allowed(tool: &Tool, read_only: bool) -> bool {
+    !read_only
+        || tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false)
+}
+
+/// The MCP tools as an HTTP service, for `/api/mcp`.
+///
+/// Stateless and JSON: each HTTP request is a complete MCP exchange and gets
+/// a plain JSON answer, with no MCP session kept in memory. Libris tools
+/// answer at once and never push messages to the client, so nothing is lost,
+/// and a restarted (or second) server answers the next request just the same.
+///
+/// rmcp checks the `Host` header against loopback names by default, which
+/// stops DNS rebinding (a web page tricking your browser into calling a
+/// server on your machine). A server on a public name must list it.
+pub fn http_service<S>(
+    service: Arc<Mutex<LibraryService<S>>>,
+) -> StreamableHttpService<LibrisServer<S>, LocalSessionManager>
+where
+    S: Store + Send + 'static,
+{
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true);
+    StreamableHttpService::new(
+        move || Ok(LibrisServer::shared(service.clone())),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    )
+}
+
 #[tool_handler]
 impl<S> ServerHandler for LibrisServer<S>
 where
     S: Store + Send + 'static,
 {
+    // `#[tool_handler]` would write these two; they are written by hand so a
+    // read-only token sees and calls only the read-only tools.
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        reject_cursor(request.as_ref())?;
+        let read_only = is_read_only(&context);
+        let tools = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| allowed(tool, read_only))
+            .collect();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let read_only = is_read_only(&context);
+        let permitted = self
+            .tool_router
+            .get(&request.name)
+            .is_some_and(|tool| allowed(tool, read_only));
+        if read_only && !permitted {
+            return Err(ErrorData::invalid_request(
+                format!(
+                    "tool {} needs a token that may write; this token is read-only",
+                    request.name
+                ),
+                None,
+            ));
+        }
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
+    }
+
     fn get_info(&self) -> ServerConfig {
         // `from_build_env` would name the SDK itself ("rmcp"), so set ours.
         let mut info = Implementation::from_build_env();
