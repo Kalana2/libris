@@ -15,13 +15,13 @@ At the time of writing, `cargo test` and the front-end checks run these suites:
 \toprule
 \textbf{Suite} & \textbf{Tests} & \textbf{What it covers}\\
 \midrule
-Library unit tests & 179 & Domain rules, stores, contract suites, services\\
-Binary unit tests & 97 & CLI parsing, HTTP API, sign-in, MCP tools\\
+Library unit tests & 191 & Domain rules, stores, contract suites, services\\
+Binary unit tests & 102 & CLI parsing, HTTP API, sign-in, tokens, MCP tools\\
 \texttt{tests/library\_flow.rs} & 3 & Whole flows through the public API\\
 \texttt{tests/persistence.rs} & 2 & Data survives restarts, JSON and SQLite\\
-\texttt{tests/processes.rs} & 7 & Real \texttt{libris} processes side by side\\
+\texttt{tests/processes.rs} & 8 & Real \texttt{libris} processes side by side\\
 Doc tests & 1 & The \texttt{lend\_book} example compiles and runs\\
-Front end (Vitest) & 67 & Pure helpers, pages, dialogs, the API client\\
+Front end (Vitest) & 77 & Pure helpers, pages, dialogs, the API client\\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -637,12 +637,12 @@ jobs:
 % ============================================================================
 \section{Glossary}
 
-\begin{center}
-\small
-\begin{tabularx}{\linewidth}{@{}>{\bfseries\raggedright}p{40mm} X@{}}
+{\small
+\begin{xltabular}{\linewidth}{@{}>{\bfseries\raggedright\arraybackslash}p{40mm} X@{}}
 \toprule
 Term & Meaning\\
 \midrule
+\endhead
 Newtype & A struct with one field, such as \texttt{BookId(u32)}: free at run time, a distinct type
   at compile time.\\
 Trait & A set of methods a type promises to have; Rust's interfaces.\\
@@ -674,6 +674,15 @@ Argon2id & A slow, memory-hard password hash designed to make guessing expensive
 Salt & Random bytes mixed into each password hash, so equal passwords hash differently.\\
 PHC string & A hash stored with its algorithm, settings and salt in one text value.\\
 Constant-time comparison & A comparison whose speed does not depend on how much matched.\\
+API token & A long random string (\texttt{lbr\_...}) a program sends instead of a password;
+  named, revocable, stored only as a hash.\\
+Bearer token & A credential that works for whoever holds (bears) it, sent as
+  \texttt{Authorization: Bearer ...}.\\
+TokenRepository & The storage trait for API tokens: add, look up by hash, list, revoke by name
+  or by user.\\
+Least privilege & Giving each program only the power its job needs, such as a read-only token
+  for a reporting script.\\
+Safe method & An HTTP method that promises not to change anything on the server: GET, HEAD,
+  OPTIONS.\\
 \bottomrule
-\end{tabularx}
-\end{center}
+\end{xltabular}}

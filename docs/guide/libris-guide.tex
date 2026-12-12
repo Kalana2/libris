@@ -18,6 +18,7 @@
 \usepackage{graphicx}
 \usepackage{booktabs}
 \usepackage{tabularx}
+\usepackage{xltabular}  % tabularx that can break across pages
 \usepackage{array}
 \usepackage{enumitem}
 \usepackage{csquotes}
@@ -72,6 +73,8 @@
   {\sffamily\normalsize\bfseries\color{accentdark}}{}{0em}{}
 \setcounter{secnumdepth}{1}
 \setcounter{tocdepth}{1}
+% Room for three-digit page numbers in the table of contents.
+\makeatletter\renewcommand{\@pnumwidth}{2.2em}\makeatother
 
 % ---------------------------------------------------------------- headers
 \pagestyle{fancy}
@@ -188,7 +191,7 @@
   {\color{accent}\rule{40mm}{2pt}}
   \vspace{10mm}
 
-  {\large Thirty-seven lessons, each with what was built, why it was built that way, and what goes wrong without it.\par}
+  {\large Thirty-eight lessons, each with what was built, why it was built that way, and what goes wrong without it.\par}
   \vfill
   {\sffamily\color{muted}
   Kala (\texttt{Kalana2})\\[1mm]

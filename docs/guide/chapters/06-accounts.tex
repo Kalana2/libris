@@ -1229,6 +1229,389 @@ redirect URL or router state), and how would you test it with `mockApi` and `ren
 \end{exercise}
 
 % ============================================================================
+\lesson{38}{API tokens}{bearer tokens, token prefixes, revocation, least privilege, safe HTTP methods}{feat(auth): add API tokens for scripts and agents}
+
+Sessions suit people: a browser shows a form, a librarian types a password, a cookie arrives.
+A backup script running at night, or an AI agent calling the API, has no browser and should not
+hold a password at all. Programs get an \term{API token} instead: a long random string that a
+person creates once, gives to the program, and can take back at any time.
+
+\begin{lstlisting}[style=plain,language={}]
+$ libris token create --user kala --name backup-script
+Created a token "backup-script" for kala. Copy it now: it is shown only this once.
+lbr_3f9a0c...e71b          (64 hex characters after the prefix)
+
+$ curl -H "Authorization: Bearer lbr_3f9a0c...e71b" localhost:3000/api/books
+\end{lstlisting}
+
+\subsection{The token: a name, an owner, a permission}
+
+\begin{lstlisting}
+pub struct ApiToken {
+    token_hash: String,
+    user: Username,
+    name: String,
+    read_only: bool,
+    /// Unix time (seconds) when it was created.
+    created_at: i64,
+}
+
+pub fn new(token_hash: impl Into<String>, user: Username, name: &str,
+           read_only: bool, created_at: i64) -> Result<Self, LibrisError> {
+    let name = name.trim();
+    let length = name.chars().count();
+    if length == 0 || length > MAX_TOKEN_NAME_LEN || name.chars().any(char::is_control) {
+        return Err(LibrisError::InvalidTokenName);
+    }
+    // ...
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{The name} (\enquote{backup-script}, \enquote{claude-agent}) is how people tell their
+    tokens apart, and how a token is revoked. It is unique per user, so \enquote{revoke alice's
+    ci token} always means exactly one token. Control characters are refused, because a name
+    with a line break would forge extra lines in `token list`.
+  \item \textbf{The owner} is a librarian account: a token acts \emph{as} that user, never as
+    some anonymous super-user.
+  \item \textbf{\texttt{read\_only}} is the permission, explained below.
+  \item \textbf{No token field}: like a session, the token itself is never stored, only its hash.
+\end{itemize}
+
+\subsection{Creating a token: shown once, stored as a hash}
+
+\begin{lstlisting}
+pub const API_TOKEN_PREFIX: &str = "lbr_";
+
+pub fn create_token(&mut self, user: &str, name: &str, read_only: bool, now: i64)
+    -> Result<String, LibrisError> {
+    let user = Username::new(user)?;
+    self.users.get_user(&user)?;          // only for an account that exists
+    let token = format!("{API_TOKEN_PREFIX}{}", new_token()?);
+    self.users.add_token(ApiToken::new(token_hash(&token), user, name, read_only, now)?)?;
+    Ok(token)
+}
+\end{lstlisting}
+
+The randomness (32 bytes from the operating system) and the SHA-256 hash are the same as for
+session tokens in Lesson 36, for the same reasons: 256 random bits cannot be guessed, so a fast
+hash is enough, and a copy of the database cannot be used to call the API.
+
+Because only the hash is stored, the token \emph{cannot} be shown again later: nobody has it but
+the person who just created it. That is why the CLI says \enquote{shown only this once}, and why
+`token list` shows names, owners and permissions but never a token. Losing a token is not a
+problem to solve: revoke it and create a new one.
+
+\subsubsection{Why the \texttt{lbr\_} prefix}
+\begin{itemize}
+  \item \textbf{Secret scanners.} GitHub, GitLab and many tools search commits and logs for
+    strings that look like credentials. A distinctive prefix lets a rule such as
+    \texttt{lbr\_[0-9a-f]\{64\}} spot a leaked Libris token, with no false alarms on ordinary hex.
+  \item \textbf{People.} Someone who finds \texttt{lbr\_...} in a config file knows at once what it
+    is and where to revoke it.
+  \item \textbf{Cheap rejection.} `token_access` turns away anything without the prefix before
+    hashing or touching the database.
+\end{itemize}
+
+\begin{lstlisting}
+pub fn token_access(&self, token: &str) -> Result<ApiToken, LibrisError> {
+    if !token.starts_with(API_TOKEN_PREFIX) {
+        return Err(LibrisError::Unauthenticated);
+    }
+    self.users
+        .get_token(&token_hash(token))?
+        .ok_or(LibrisError::Unauthenticated)
+}
+\end{lstlisting}
+
+\begin{compare}[In practice: GitHub]
+GitHub personal access tokens work the same way: a prefix (\texttt{ghp\_} for classic tokens,
+\texttt{github\_pat\_} for fine-grained ones), shown once at creation, revocable from the settings
+page, and fine-grained tokens can be limited to read-only access. Libris copies the design, at a
+smaller scale.
+\end{compare}
+
+\subsection{Storage: migration 4}
+
+\begin{lstlisting}[style=plain,language=SQL]
+CREATE TABLE api_tokens (
+    token_hash TEXT    NOT NULL PRIMARY KEY CHECK (length(token_hash) = 64),
+    user_name  TEXT    NOT NULL,
+    name       TEXT    NOT NULL,
+    read_only  INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    UNIQUE (user_name, name)
+) STRICT;
+\end{lstlisting}
+
+Two rules can refuse an `INSERT` here: the primary key (two equal hashes, which with 256 random
+bits never happens) and `UNIQUE (user_name, name)` (a user re-using a token name, which happens
+all the time). SQLite reports them with different extended codes, and `add_token` maps only the
+second one to the domain error:
+
+\begin{lstlisting}
+.map_err(|e| match &e {
+    // The UNIQUE (user_name, name) rule, not the primary key.
+    rusqlite::Error::SqliteFailure(failure, _)
+        if failure.extended_code.get() == ffi::SQLITE_CONSTRAINT_UNIQUE =>
+    {
+        LibrisError::DuplicateToken(token.user().clone(), token.name().to_string())
+    }
+    _ => storage(e),
+})?;
+\end{lstlisting}
+
+Mapping every constraint failure to \enquote{duplicate name} would be wrong in the same way Lesson
+33 warned about: a different failure must not read as a plausible but false answer.
+
+The trait follows the pattern of sessions: `add_token`, `get_token` by hash, `list_tokens` ordered
+by user then name, `remove_token(user, name)` and `remove_tokens_of(user)`. `remove_user` now
+deletes the user's sessions \emph{and} tokens before the account itself, so no credential outlives
+its owner.
+
+\subsection{Tokens do not expire}
+
+Sessions end after 12 hours, because a forgotten browser on a shared computer is a real risk.
+Tokens last until revoked, because a nightly script that stops working every few hours is useless.
+The trade-off: a leaked token stays valid until someone notices. The answers are the ones the rest
+of the lesson provides:
+
+\begin{itemize}
+  \item \textbf{Revocation is immediate.} `libris token revoke` deletes the row, and every Libris
+    process checks the shared database on each request, so the very next call fails.
+  \item \textbf{Read-only where possible}, so a leaked reporting token cannot change anything.
+  \item \textbf{One token per program}, so revoking one does not break the others, and
+    \textbf{rotation}: create the new token, switch the program over, revoke the old one.
+\end{itemize}
+
+\subsection{On the HTTP side: Authorization: Bearer}
+
+\begin{lstlisting}
+/// The bearer token from `Authorization: Bearer lbr_...`. `Some(None)` for
+/// an `Authorization` header that is not a bearer token at all.
+fn bearer_token(headers: &HeaderMap) -> Option<Option<String>> {
+    let value = headers.get(header::AUTHORIZATION)?;
+    Some(value.to_str().ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|token| token.trim().to_string()))
+}
+
+fn access<A>(auth: &AuthState<A>, headers: &HeaderMap) -> Result<Access, ApiError> {
+    if let Some(bearer) = bearer_token(headers) {
+        let token = bearer.ok_or(LibrisError::Unauthenticated)?;
+        let found = lock(auth).token_access(&token)?;
+        return Ok(Access { user: found.user().clone(), read_only: found.read_only() });
+    }
+    let token = session_token(headers).ok_or(LibrisError::Unauthenticated)?;
+    let user = lock(auth).session_user(&token, now())?;
+    Ok(Access { user, read_only: false })
+}
+\end{lstlisting}
+
+\enquote{Bearer} means \enquote{whoever bears (holds) this token is let in}: no password, no
+signature, just possession. The `Option<Option<String>>` keeps three cases apart: no header at all
+(`None`), a header that is not a bearer token (`Some(None)`, for example HTTP Basic), and a bearer
+token (`Some(Some(token))`).
+
+\subsubsection{An Authorization header is judged on its own}
+If a request carries an `Authorization` header, the session cookie is not even looked at. A
+broken token therefore fails at once, even in a browser that also has a valid cookie. Falling back
+to the cookie would hide the mistake: the script would seem to work while you test it in the same
+browser, then fail in production, or worse, run with your session's rights instead of the token's.
+
+\subsection{Least privilege: read-only tokens}
+
+\begin{lstlisting}
+pub async fn require_auth<A>(State(auth): State<AuthState<A>>, request: Request, next: Next)
+    -> Result<Response, ApiError> {
+    let access = access(&auth, request.headers())?;
+    // "Safe" methods (GET, HEAD, OPTIONS) only read, by the rules of HTTP.
+    if access.read_only && !request.method().is_safe() {
+        return Err(LibrisError::ReadOnlyToken.into());
+    }
+    Ok(next.run(request).await)
+}
+\end{lstlisting}
+
+\term{Least privilege}: give each program exactly the power its job needs. A reporting script only
+reads, so its token cannot lend, remove or mark anything lost, even if it leaks or the script has a
+bug.
+
+The check uses HTTP's own definition: the \term{safe methods} (GET, HEAD, OPTIONS) promise not to
+change anything on the server, and the Libris API keeps that promise, since every change is a
+POST or DELETE. So one line in the middleware covers every current and future route, with no list
+of \enquote{write endpoints} to keep up to date. The middleware was renamed from `require_session`
+to `require_auth`, since it now accepts both kinds of credentials.
+
+\begin{note}[401 or 403?]
+\textbf{401 Unauthorized} means \enquote{I don't know who you are}: no credentials, or bad ones.
+Signing in again may help. \textbf{403 Forbidden} means \enquote{I know who you are, and this is
+not allowed}: signing in again changes nothing. A read-only token trying to write gets 403
+\texttt{token\_read\_only}; a revoked or made-up token gets 401 \texttt{unauthenticated}.
+\end{note}
+
+`GET /api/me` also reports the permission, so a program can check what its token may do:
+\texttt{\{"username": "kala", "read\_only": true\}} (the field is left out for full access).
+
+\subsection{Leaks, not CSRF}
+
+Bearer tokens have the opposite risk profile from cookies:
+
+\begin{itemize}
+  \item \textbf{No CSRF risk.} A browser attaches cookies to requests by itself, which is what
+    CSRF abuses. It never adds an `Authorization` header on its own, so another website cannot
+    make your browser send your token.
+  \item \textbf{A real leak risk.} A token is just a string that ends up in places: shell history,
+    CI logs, a config file committed by mistake, a screenshot.
+\end{itemize}
+
+The CLI is built around that second risk. The token is printed to \textbf{stdout} and the warning
+to \textbf{stderr}, so a script can capture the token alone without it ever showing on screen:
+
+\begin{lstlisting}
+let token = accounts.create_token(&user, &name, read_only, now)?;
+// The warning goes to stderr, so `TOKEN=$(libris token create ...)`
+// captures the token alone.
+eprintln!(
+    "Created {} token {name:?} for {user}. Copy it now: it is shown only this once.",
+    if read_only { "a read-only" } else { "a" }
+);
+Ok(token)
+\end{lstlisting}
+
+\begin{compare}[In Python]
+A client sends the token the same way from any language. With `requests`:
+\texttt{requests.get(url, headers=\{"Authorization": f"Bearer \{token\}"\})}, with the token read
+from an environment variable, never written into the script itself.
+\end{compare}
+
+\begin{why}
+Programs need credentials that are separate from people's passwords, that each do one job, and
+that can be taken back without changing anyone's password. Named, revocable, optionally read-only
+tokens give exactly that, and storing only hashes keeps a database copy harmless.
+\end{why}
+
+\begin{without}
+Without tokens, every script would hold a librarian's password: changing it would break every
+script, a leak from any one of them would expose the whole account, and there would be no way to
+tell which program did what. Without read-only tokens, the reporting script that only ever reads
+could still remove books the day its token leaks.
+\end{without}
+
+\subsection{How it is tested}
+
+\subsubsection{Service unit tests}
+Five tests in `src/service/accounts.rs`, with the fixed `NOW` clock:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{60mm} X@{}}
+\toprule
+\textbf{Test} & \textbf{What it proves}\\
+\midrule
+\texttt{a\_\allowbreak token\_\allowbreak is\_\allowbreak shown\_\allowbreak once\_\allowbreak and\_\allowbreak only\_\allowbreak its\_\allowbreak hash\_\allowbreak is\_\allowbreak stored} & The token has the prefix and
+  68 characters; the listed record holds its hash, never the token.\\
+\texttt{a\_\allowbreak valid\_\allowbreak token\_\allowbreak names\_\allowbreak its\_\allowbreak user\_\allowbreak and\_\allowbreak permissions} & The lookup by token returns the owner
+  and the read-only flag.\\
+\texttt{anything\_\allowbreak but\_\allowbreak a\_\allowbreak live\_\allowbreak token\_\allowbreak is\_\allowbreak unauthenticated} & Empty, bare prefix, made-up, prefix
+  stripped, and revoked tokens are all refused alike.\\
+\texttt{token\_\allowbreak names\_\allowbreak are\_\allowbreak unique\_\allowbreak per\_\allowbreak user\_\allowbreak and\_\allowbreak must\_\allowbreak belong\_\allowbreak to\_\allowbreak a\_\allowbreak user} & Duplicate names fail
+  per user only; unknown users and unknown token names fail with their own errors.\\
+\texttt{removing\_\allowbreak a\_\allowbreak user\_\allowbreak revokes\_\allowbreak their\_\allowbreak tokens} & No token outlives its account.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The test of invalid tokens loops over several bad inputs with one assertion, so adding a new kind
+of bad token is one more string in the list:
+
+\begin{lstlisting}
+for bad in ["", "lbr_", unknown.as_str(), without_prefix.as_str()] {
+    assert_eq!(s.token_access(bad), Err(LibrisError::Unauthenticated), "{bad:?}");
+}
+s.revoke_token("alice", "reports").unwrap();
+assert_eq!(s.token_access(&token), Err(LibrisError::Unauthenticated));
+\end{lstlisting}
+
+\subsubsection{Contract tests on both stores}
+Three new rules in the account contract, run against `InMemoryStore` and `SqliteStore`:
+lookup by hash and listing by user then name, names unique per user (but shared across users),
+and revoking by name or by user. The SQLite run is what proves the `SQLITE_CONSTRAINT_UNIQUE`
+mapping, since the in-memory store checks uniqueness in plain Rust.
+
+\subsubsection{Unit test of the header parsing}
+\begin{lstlisting}
+assert_eq!(bearer_token(&headers), None);
+headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer lbr_abc"));
+assert_eq!(bearer_token(&headers), Some(Some("lbr_abc".to_string())));
+headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic dXNlcjpwdw=="));
+assert_eq!(bearer_token(&headers), Some(None));
+\end{lstlisting}
+
+\subsubsection{HTTP tests with tokens}
+The test app from Lesson 36 now also creates two tokens for the librarian, one read-write and one
+read-only. A `send_with` helper sends any `Authorization` header, with or without a cookie:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{60mm} X@{}}
+\toprule
+\textbf{Test} & \textbf{What it proves}\\
+\midrule
+\texttt{an\_\allowbreak api\_\allowbreak token\_\allowbreak works\_\allowbreak like\_\allowbreak a\_\allowbreak session} & GET and POST succeed with the token alone, and
+  \texttt{/api/me} names the owner.\\
+\texttt{a\_\allowbreak read\_\allowbreak only\_\allowbreak token\_\allowbreak reads\_\allowbreak but\_\allowbreak cannot\_\allowbreak change\_\allowbreak anything} & GET is 200; POST and DELETE are
+  403 \texttt{token\_read\_only}; the book is unchanged afterwards; \texttt{/api/me} says
+  \texttt{read\_only: true}.\\
+\texttt{a\_\allowbreak bad\_\allowbreak authorization\_\allowbreak header\_\allowbreak is\_\allowbreak refused\_\allowbreak even\_\allowbreak with\_\allowbreak a\_\allowbreak good\_\allowbreak cookie} & A made-up token,
+  a non-token bearer and HTTP Basic are all 401, although a valid session cookie came along.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{The CLI, through real processes}
+`api_tokens_are_managed_from_the_command_line` in `tests/processes.rs` runs the real binary:
+
+\begin{itemize}
+  \item stdout of `token create` is exactly the token (prefix, 68 characters), so a script can
+    capture it, and stderr carries the warning;
+  \item `token list` shows \texttt{alice, ci, read-only} and not the token;
+  \item every file in the data directory is scanned byte by byte: the token is nowhere on disk;
+  \item revoking works once and fails the second time, and the list is then empty.
+\end{itemize}
+
+\subsubsection{End to end with curl}
+A real `libris serve` on a scratch database, with a read-write and a read-only token created by
+the CLI:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X r@{}}
+\toprule
+\textbf{Token} & \textbf{Request} & \textbf{Answer}\\
+\midrule
+read-write & \texttt{GET /api/books} & 200\\
+read-write & \texttt{POST /api/books} (Dune) & 201\\
+read-only & \texttt{GET /api/books} & 200\\
+read-only & \texttt{POST /api/books/1/lost} & 403 \texttt{token\_read\_only}\\
+read-write, after \texttt{libris token revoke} & \texttt{GET /api/books} & 401 \texttt{unauthenticated}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The last row is the important one: the token was revoked by a \emph{separate CLI process} while
+the server kept running, and the server refused the very next request. No restart and no cache
+to clear, because both processes read the same SQLite file (Lesson 34).
+
+\begin{exercise}
+Add a `last_used_at` column (migration 5) that is updated each time a token is used, and show it in
+`token list`, so an unused token can be spotted and revoked. Before writing it, think about the
+cost: every authenticated request now also \emph{writes} to the database. What does that mean for
+the single-writer lock of Lesson 34, and would updating it at most once a minute per token be a
+good compromise?
+\end{exercise}
+
+% ============================================================================
 \section{What comes next}
 
 The rest of the plan turns accounts into a server that is safe to put online, then puts it there.
@@ -1239,8 +1622,6 @@ The rest of the plan turns accounts into a server that is safe to put online, th
 \toprule
 \textbf{Lesson} & \textbf{Topic} & \textbf{What it adds}\\
 \midrule
-38 & API tokens & \texttt{libris token create} prints a token once and stores its hash; scripts
-  and agents send it as a bearer token; tokens can be revoked.\\
 39 & MCP over HTTP & The same MCP server, reachable over streamable HTTP behind token
   authentication.\\
 40 & Audit log & Who did what and when, written in the same transaction as the change.\\
