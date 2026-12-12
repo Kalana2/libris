@@ -7,7 +7,7 @@ use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use cli::{Cli, Command, TopCommand, UserCommand, commands};
+use cli::{Cli, Command, TokenCommand, TopCommand, UserCommand, commands};
 use libris::LibrisError;
 use libris::repository::json::JsonStore;
 use libris::repository::sqlite::SqliteStore;
@@ -111,6 +111,57 @@ fn user(data_dir: &Path, command: UserCommand) -> Result<String, Box<dyn Error>>
     }
 }
 
+/// `libris token ...`. Tokens live in the same database as the accounts.
+fn token(data_dir: &Path, command: TokenCommand) -> Result<String, Box<dyn Error>> {
+    let mut accounts = AccountService::new(SqliteStore::open(database_path(data_dir))?);
+    match command {
+        TokenCommand::Create {
+            user,
+            name,
+            read_only,
+        } => {
+            let now = chrono::Utc::now().timestamp();
+            let token = accounts.create_token(&user, &name, read_only, now)?;
+            // The warning goes to stderr, so `TOKEN=$(libris token create ...)`
+            // captures the token alone.
+            eprintln!(
+                "Created {} token {name:?} for {user}. Copy it now: it is shown only this once.",
+                if read_only { "a read-only" } else { "a" }
+            );
+            Ok(token)
+        }
+        TokenCommand::List => {
+            let tokens = accounts.list_tokens()?;
+            if tokens.is_empty() {
+                return Ok("no tokens".to_string());
+            }
+            let lines: Vec<String> = tokens
+                .iter()
+                .map(|t| {
+                    let created = chrono::DateTime::from_timestamp(t.created_at(), 0)
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+                    let access = if t.read_only() {
+                        "read-only"
+                    } else {
+                        "read-write"
+                    };
+                    format!("{}\t{}\t{access}\tcreated {created}", t.user(), t.name())
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        TokenCommand::Revoke { user, name } => {
+            let revoked = accounts.revoke_token(&user, &name)?;
+            Ok(format!(
+                "revoked token {:?} of {}",
+                revoked.name(),
+                revoked.user()
+            ))
+        }
+    }
+}
+
 /// Asks twice on the terminal, with typing hidden, so the password never
 /// appears on screen, in the shell history or in the process list.
 fn password_from_terminal() -> Result<String, Box<dyn Error>> {
@@ -144,6 +195,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         TopCommand::Export { to } => {
             println!("{}", export(&data_dir, &to)?);
+            Ok(())
+        }
+        TopCommand::Token { command } => {
+            println!("{}", token(&data_dir, command)?);
             Ok(())
         }
         TopCommand::User { command } => {

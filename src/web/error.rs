@@ -110,9 +110,11 @@ impl IntoResponse for ApiError {
 fn status(error: &LibrisError) -> StatusCode {
     use LibrisError as E;
     match error {
-        E::BookNotFound(_) | E::MemberNotFound(_) | E::LoanNotFound(_) | E::UserNotFound(_) => {
-            StatusCode::NOT_FOUND
-        }
+        E::BookNotFound(_)
+        | E::MemberNotFound(_)
+        | E::LoanNotFound(_)
+        | E::UserNotFound(_)
+        | E::TokenNotFound(..) => StatusCode::NOT_FOUND,
 
         E::DuplicateBook(_)
         | E::DuplicateMember(_)
@@ -124,7 +126,8 @@ fn status(error: &LibrisError) -> StatusCode {
         | E::BookNotDamaged
         | E::LoanAlreadyReturned
         | E::BookStillBorrowed(_)
-        | E::DuplicateUser(_) => StatusCode::CONFLICT,
+        | E::DuplicateUser(_)
+        | E::DuplicateToken(..) => StatusCode::CONFLICT,
 
         E::EmptyName
         | E::NameTooLong
@@ -136,7 +139,11 @@ fn status(error: &LibrisError) -> StatusCode {
         | E::DateOutOfRange
         | E::InvalidUsername
         | E::PasswordTooShort
-        | E::PasswordTooLong => StatusCode::UNPROCESSABLE_ENTITY,
+        | E::PasswordTooLong
+        | E::InvalidTokenName => StatusCode::UNPROCESSABLE_ENTITY,
+
+        // Signed in, but this credential may not do that.
+        E::ReadOnlyToken => StatusCode::FORBIDDEN,
 
         E::InvalidCredentials | E::Unauthenticated => StatusCode::UNAUTHORIZED,
 
@@ -175,6 +182,10 @@ fn code(error: &LibrisError) -> &'static str {
         E::DuplicateUser(_) => "duplicate_user",
         E::InvalidCredentials => "invalid_credentials",
         E::Unauthenticated => "unauthenticated",
+        E::InvalidTokenName => "invalid_token_name",
+        E::DuplicateToken(..) => "duplicate_token",
+        E::TokenNotFound(..) => "token_not_found",
+        E::ReadOnlyToken => "token_read_only",
         E::Storage(_) => "storage_error",
         E::MissingField(_) => "missing_field",
         E::InvalidPages => "invalid_pages",
@@ -258,9 +269,13 @@ mod tests {
             LibrisError::PasswordTooShort,
             LibrisError::PasswordTooLong,
             LibrisError::UserNotFound(alice.clone()),
-            LibrisError::DuplicateUser(alice),
+            LibrisError::DuplicateUser(alice.clone()),
             LibrisError::InvalidCredentials,
             LibrisError::Unauthenticated,
+            LibrisError::InvalidTokenName,
+            LibrisError::DuplicateToken(alice.clone(), "x".into()),
+            LibrisError::TokenNotFound(alice, "x".into()),
+            LibrisError::ReadOnlyToken,
             LibrisError::Storage(String::new()),
             LibrisError::MissingField("title"),
             LibrisError::InvalidPages,

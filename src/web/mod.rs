@@ -15,7 +15,7 @@ use axum::Router;
 use axum::http::{HeaderValue, Method, header};
 use axum::middleware;
 use axum::routing::{get, post};
-use libris::repository::{SessionRepository, Store, UserRepository};
+use libris::repository::{SessionRepository, Store, TokenRepository, UserRepository};
 use libris::service::accounts::AccountService;
 use libris::service::library::LibraryService;
 use tower_http::cors::CorsLayer;
@@ -40,7 +40,7 @@ pub fn serve<S, A>(
 ) -> Result<(), Box<dyn Error>>
 where
     S: Store + Send + 'static,
-    A: UserRepository + SessionRepository + Send + 'static,
+    A: UserRepository + SessionRepository + TokenRepository + Send + 'static,
 {
     let has_ui = web_dir.join("index.html").is_file();
     let app = router(service, accounts, has_ui.then_some(web_dir));
@@ -77,7 +77,7 @@ fn router<S, A>(
 ) -> Router
 where
     S: Store + Send + 'static,
-    A: UserRepository + SessionRepository + Send + 'static,
+    A: UserRepository + SessionRepository + TokenRepository + Send + 'static,
 {
     let state: AppState<S> = Arc::new(Mutex::new(service));
     let auth_state: auth::AuthState<A> = Arc::new(Mutex::new(accounts));
@@ -90,7 +90,7 @@ where
         .route("/me", get(auth::me::<A>))
         .with_state(auth_state.clone());
 
-    // The library: every route behind `require_session`. `route_layer`
+    // The library: every route behind `require_auth`. `route_layer`
     // wraps only these routes, so an unknown URL is still a 404, not a 401.
     let library = Router::new()
         .route(
@@ -117,7 +117,7 @@ where
         .route("/loans/{id}/return", post(handlers::return_book::<S>))
         .route_layer(middleware::from_fn_with_state(
             auth_state,
-            auth::require_session::<A>,
+            auth::require_auth::<A>,
         ))
         .with_state(state);
 
@@ -180,6 +180,9 @@ mod tests {
     struct TestApp {
         router: Router,
         cookie: String,
+        /// An API token of the librarian, and a read-only one.
+        token: String,
+        read_only_token: String,
     }
 
     /// The app over `service`, with one account, `librarian`, signed in.
@@ -187,10 +190,18 @@ mod tests {
         let mut accounts = AccountService::new(InMemoryStore::new());
         accounts.add_user("librarian", PASSWORD).unwrap();
         let now = chrono::Utc::now().timestamp();
-        let (token, _) = accounts.login("librarian", PASSWORD, now).unwrap();
+        let (session, _) = accounts.login("librarian", PASSWORD, now).unwrap();
+        let token = accounts
+            .create_token("librarian", "script", false, now)
+            .unwrap();
+        let read_only_token = accounts
+            .create_token("librarian", "reports", true, now)
+            .unwrap();
         TestApp {
             router: router(service, accounts, web_dir),
-            cookie: format!("{}={token}", auth::COOKIE),
+            cookie: format!("{}={session}", auth::COOKIE),
+            token,
+            read_only_token,
         }
     }
 
@@ -764,5 +775,104 @@ mod tests {
         // Signing out again, or without a cookie, is harmless.
         let (status, _, _) = send_as(&app, None, "POST", "/api/logout", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    // ---------------- API tokens
+
+    /// Sends one request with `Authorization: <authorization>` and no cookie
+    /// (or with `cookie`, when given).
+    async fn send_with(
+        app: &TestApp,
+        authorization: &str,
+        cookie: Option<&str>,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", authorization);
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        let request = match body {
+            Some(json) => request
+                .header("content-type", "application/json")
+                .body(Body::from(json.to_string())),
+            None => request.body(Body::empty()),
+        };
+        let response = app.router.clone().oneshot(request.unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_api_token_works_like_a_session() {
+        let app = app();
+        let bearer = format!("Bearer {}", app.token);
+        let (status, body) = send_with(&app, &bearer, None, "GET", "/api/books", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().unwrap().len(), 2);
+        let (status, _) = send_with(
+            &app,
+            &bearer,
+            None,
+            "POST",
+            "/api/books/2/damaged",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, me) = send_with(&app, &bearer, None, "GET", "/api/me", None).await;
+        assert_eq!(me, json!({"username": "librarian"}));
+    }
+
+    #[tokio::test]
+    async fn a_read_only_token_reads_but_cannot_change_anything() {
+        let app = app();
+        let bearer = format!("Bearer {}", app.read_only_token);
+        let (status, _) = send_with(&app, &bearer, None, "GET", "/api/loans", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = send_with(
+            &app,
+            &bearer,
+            None,
+            "POST",
+            "/api/books/2/lost",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "token_read_only");
+        let (status, _) = send_with(&app, &bearer, None, "DELETE", "/api/books/2", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Nothing changed.
+        assert_eq!(get(&app, "/api/books/2").await.1["status"], "available");
+        let (_, me) = send_with(&app, &bearer, None, "GET", "/api/me", None).await;
+        assert_eq!(me, json!({"username": "librarian", "read_only": true}));
+    }
+
+    #[tokio::test]
+    async fn a_bad_authorization_header_is_refused_even_with_a_good_cookie() {
+        let app = app();
+        let made_up = format!("Bearer lbr_{}", "0".repeat(64));
+        for authorization in [made_up.as_str(), "Bearer not-a-token", "Basic dXNlcjpwdw=="] {
+            let (status, body) = send_with(
+                &app,
+                authorization,
+                Some(&app.cookie),
+                "GET",
+                "/api/books",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization}");
+            assert_eq!(body["error"], "unauthenticated");
+        }
     }
 }

@@ -11,6 +11,7 @@ use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
+use crate::domain::token::ApiToken;
 use crate::domain::user::{User, Username};
 
 /// Storage for books. The service depends on this trait, not on a
@@ -108,6 +109,25 @@ pub trait SessionRepository {
 
     /// Deletes sessions that expired at or before `now`.
     fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError>;
+}
+
+/// Storage for API tokens, looked up by the hash of the token.
+pub trait TokenRepository {
+    /// Stores a new token. Fails with `DuplicateToken` if the user already
+    /// has a token with this name.
+    fn add_token(&mut self, token: ApiToken) -> Result<(), LibrisError>;
+
+    /// `None` if no token has this hash.
+    fn get_token(&self, token_hash: &str) -> Result<Option<ApiToken>, LibrisError>;
+
+    /// All tokens, ordered by user, then name.
+    fn list_tokens(&self) -> Result<Vec<ApiToken>, LibrisError>;
+
+    /// Revokes one token. Fails with `TokenNotFound` if there is none.
+    fn remove_token(&mut self, user: &Username, name: &str) -> Result<ApiToken, LibrisError>;
+
+    /// Revokes every token of one user (when the account is removed).
+    fn remove_tokens_of(&mut self, user: &Username) -> Result<(), LibrisError>;
 }
 
 /// All the storage the service needs, plus transactions (the Unit of Work

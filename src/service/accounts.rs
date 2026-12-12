@@ -16,8 +16,9 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::error::LibrisError;
 use crate::domain::session::Session;
+use crate::domain::token::ApiToken;
 use crate::domain::user::{User, Username};
-use crate::repository::{SessionRepository, UserRepository};
+use crate::repository::{SessionRepository, TokenRepository, UserRepository};
 
 /// Shortest password accepted, in characters. Length is what makes a
 /// password hard to guess, so it is the only rule: no "one digit, one
@@ -36,12 +37,17 @@ pub const SESSION_LIFETIME_SECS: i64 = 12 * 60 * 60;
 /// Random bytes in a session token: 256 bits, far beyond guessing.
 const TOKEN_BYTES: usize = 32;
 
-/// Account use cases, over any store that holds users and sessions.
-pub struct AccountService<U: UserRepository + SessionRepository> {
+/// Every API token starts with this. It tells people and secret scanners
+/// (such as GitHub's) what a leaked string is, and lets `token_user` turn
+/// away anything else before touching storage.
+pub const API_TOKEN_PREFIX: &str = "lbr_";
+
+/// Account use cases, over any store that holds users, sessions and tokens.
+pub struct AccountService<U: UserRepository + SessionRepository + TokenRepository> {
     users: U,
 }
 
-impl<U: UserRepository + SessionRepository> AccountService<U> {
+impl<U: UserRepository + SessionRepository + TokenRepository> AccountService<U> {
     pub fn new(users: U) -> Self {
         Self { users }
     }
@@ -67,13 +73,14 @@ impl<U: UserRepository + SessionRepository> AccountService<U> {
         self.users.list_users()
     }
 
-    /// Deletes an account and signs it out everywhere. The sessions go
-    /// first: if deleting the user then fails, the worst case is a user who
+    /// Deletes an account, signs it out everywhere and revokes its API
+    /// tokens. Sessions and tokens go first: if deleting the user then fails, the worst case is a user who
     /// must sign in again, never a session that outlives its account.
     pub fn remove_user(&mut self, name: &str) -> Result<User, LibrisError> {
         let name = Username::new(name)?;
         self.users.get_user(&name)?;
         self.users.remove_sessions_of(&name)?;
+        self.users.remove_tokens_of(&name)?;
         self.users.remove_user(&name)
     }
 
@@ -106,7 +113,7 @@ impl<U: UserRepository + SessionRepository> AccountService<U> {
     }
 }
 
-impl<U: UserRepository + SessionRepository> AccountService<U> {
+impl<U: UserRepository + SessionRepository + TokenRepository> AccountService<U> {
     /// Signs in: checks the password, then starts a session. Returns the
     /// session token for the browser's cookie. This is the only moment the
     /// token exists outside the browser; storage keeps only its hash.
@@ -147,6 +154,53 @@ impl<U: UserRepository + SessionRepository> AccountService<U> {
     /// working even if a copy of the cookie survives somewhere.
     pub fn logout(&mut self, token: &str) -> Result<(), LibrisError> {
         self.users.remove_session(&token_hash(token))
+    }
+}
+
+impl<U: UserRepository + SessionRepository + TokenRepository> AccountService<U> {
+    /// Creates an API token for `user`, called `name` (unique per user).
+    /// Returns the token, `lbr_` and 64 hex characters. This is the only
+    /// time it is ever shown: storage keeps only its hash.
+    pub fn create_token(
+        &mut self,
+        user: &str,
+        name: &str,
+        read_only: bool,
+        now: i64,
+    ) -> Result<String, LibrisError> {
+        let user = Username::new(user)?;
+        self.users.get_user(&user)?;
+        let token = format!("{API_TOKEN_PREFIX}{}", new_token()?);
+        self.users.add_token(ApiToken::new(
+            token_hash(&token),
+            user,
+            name,
+            read_only,
+            now,
+        )?)?;
+        Ok(token)
+    }
+
+    /// All tokens (never the tokens themselves: those were never stored).
+    pub fn list_tokens(&self) -> Result<Vec<ApiToken>, LibrisError> {
+        self.users.list_tokens()
+    }
+
+    /// Revokes a token. It stops working at once, everywhere.
+    pub fn revoke_token(&mut self, user: &str, name: &str) -> Result<ApiToken, LibrisError> {
+        self.users.remove_token(&Username::new(user)?, name.trim())
+    }
+
+    /// The token a request presented, if it is valid. Anything else, a
+    /// revoked token, a made-up one or one without the prefix, is
+    /// `Unauthenticated`.
+    pub fn token_access(&self, token: &str) -> Result<ApiToken, LibrisError> {
+        if !token.starts_with(API_TOKEN_PREFIX) {
+            return Err(LibrisError::Unauthenticated);
+        }
+        self.users
+            .get_token(&token_hash(token))?
+            .ok_or(LibrisError::Unauthenticated)
     }
 }
 
@@ -369,6 +423,89 @@ mod tests {
             s.remove_user("alice"),
             Err(LibrisError::UserNotFound(Username::new("alice").unwrap()))
         );
+    }
+
+    #[test]
+    fn a_token_is_shown_once_and_only_its_hash_is_stored() {
+        let mut s = service();
+        let token = s
+            .create_token("alice", "backup script", false, NOW)
+            .unwrap();
+        assert!(token.starts_with(API_TOKEN_PREFIX));
+        assert_eq!(token.len(), API_TOKEN_PREFIX.len() + TOKEN_BYTES * 2);
+
+        let listed = s.list_tokens().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name(), "backup script");
+        assert_eq!(listed[0].created_at(), NOW);
+        assert_eq!(listed[0].token_hash(), token_hash(&token));
+        assert!(
+            !listed[0]
+                .token_hash()
+                .contains(&token[API_TOKEN_PREFIX.len()..])
+        );
+    }
+
+    #[test]
+    fn a_valid_token_names_its_user_and_permissions() {
+        let mut s = service();
+        let token = s.create_token("alice", "reports", true, NOW).unwrap();
+        let access = s.token_access(&token).unwrap();
+        assert_eq!(access.user().as_str(), "alice");
+        assert!(access.read_only());
+    }
+
+    #[test]
+    fn anything_but_a_live_token_is_unauthenticated() {
+        let mut s = service();
+        let token = s.create_token("alice", "reports", false, NOW).unwrap();
+        let unknown = format!("{API_TOKEN_PREFIX}{}", "0".repeat(64));
+        let without_prefix = token[API_TOKEN_PREFIX.len()..].to_string();
+        for bad in ["", "lbr_", unknown.as_str(), without_prefix.as_str()] {
+            assert_eq!(
+                s.token_access(bad),
+                Err(LibrisError::Unauthenticated),
+                "{bad:?}"
+            );
+        }
+        s.revoke_token("alice", "reports").unwrap();
+        assert_eq!(s.token_access(&token), Err(LibrisError::Unauthenticated));
+    }
+
+    #[test]
+    fn token_names_are_unique_per_user_and_must_belong_to_a_user() {
+        let mut s = service();
+        s.add_user("bob", GOOD).unwrap();
+        s.create_token("alice", "ci", false, NOW).unwrap();
+        assert_eq!(
+            s.create_token("alice", "ci", true, NOW),
+            Err(LibrisError::DuplicateToken(
+                Username::new("alice").unwrap(),
+                "ci".into()
+            ))
+        );
+        // Another user may use the same name.
+        assert!(s.create_token("bob", "ci", false, NOW).is_ok());
+        assert_eq!(
+            s.create_token("mallory", "ci", false, NOW),
+            Err(LibrisError::UserNotFound(Username::new("mallory").unwrap()))
+        );
+        assert_eq!(
+            s.revoke_token("alice", "nope"),
+            Err(LibrisError::TokenNotFound(
+                Username::new("alice").unwrap(),
+                "nope".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn removing_a_user_revokes_their_tokens() {
+        let mut s = service();
+        let token = s.create_token("alice", "ci", false, NOW).unwrap();
+        s.remove_user("alice").unwrap();
+        assert_eq!(s.token_access(&token), Err(LibrisError::Unauthenticated));
+        assert!(s.list_tokens().unwrap().is_empty());
     }
 
     #[test]

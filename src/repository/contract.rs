@@ -10,12 +10,13 @@
 
 use chrono::NaiveDate;
 
-use super::{SessionRepository, Store, UserRepository};
+use super::{SessionRepository, Store, TokenRepository, UserRepository};
 use crate::domain::book::{Book, BookId, BookStatus};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
+use crate::domain::token::ApiToken;
 use crate::domain::user::{User, Username};
 
 fn book(id: u32) -> Book {
@@ -416,6 +417,70 @@ fn sessions_can_be_removed_per_user_and_when_expired<U: SessionRepository>(mut s
     assert!(sessions.get_session(&"c".repeat(64)).unwrap().is_some());
 }
 
+fn api_token(hash_digit: char, user_name: &str, token_name: &str) -> ApiToken {
+    ApiToken::new(
+        hash_digit.to_string().repeat(64),
+        name(user_name),
+        token_name,
+        false,
+        7,
+    )
+    .unwrap()
+}
+
+fn tokens_are_found_by_hash_and_listed_by_user_then_name<U: TokenRepository>(mut tokens: U) {
+    tokens.add_token(api_token('a', "carol", "ci")).unwrap();
+    tokens.add_token(api_token('b', "alice", "zeta")).unwrap();
+    tokens.add_token(api_token('c', "alice", "alpha")).unwrap();
+    assert_eq!(
+        tokens.get_token(&"b".repeat(64)).unwrap(),
+        Some(api_token('b', "alice", "zeta"))
+    );
+    assert_eq!(tokens.get_token(&"f".repeat(64)).unwrap(), None);
+    let order: Vec<(String, String)> = tokens
+        .list_tokens()
+        .unwrap()
+        .iter()
+        .map(|t| (t.user().to_string(), t.name().to_string()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("alice".into(), "alpha".into()),
+            ("alice".into(), "zeta".into()),
+            ("carol".into(), "ci".into())
+        ]
+    );
+}
+
+fn token_names_are_unique_per_user<U: TokenRepository>(mut tokens: U) {
+    tokens.add_token(api_token('a', "alice", "ci")).unwrap();
+    assert_eq!(
+        tokens.add_token(api_token('b', "alice", "ci")),
+        Err(LibrisError::DuplicateToken(name("alice"), "ci".into()))
+    );
+    assert!(tokens.add_token(api_token('c', "carol", "ci")).is_ok());
+}
+
+fn tokens_are_revoked_by_name_or_by_user<U: TokenRepository>(mut tokens: U) {
+    tokens.add_token(api_token('a', "alice", "ci")).unwrap();
+    tokens.add_token(api_token('b', "alice", "backup")).unwrap();
+    tokens.add_token(api_token('c', "carol", "ci")).unwrap();
+    assert_eq!(
+        tokens.remove_token(&name("alice"), "ci").unwrap(),
+        api_token('a', "alice", "ci")
+    );
+    assert_eq!(
+        tokens.remove_token(&name("alice"), "ci"),
+        Err(LibrisError::TokenNotFound(name("alice"), "ci".into()))
+    );
+    tokens.remove_tokens_of(&name("alice")).unwrap();
+    assert_eq!(
+        tokens.list_tokens().unwrap(),
+        vec![api_token('c', "carol", "ci")]
+    );
+}
+
 macro_rules! user_contract_tests {
     ($store:ident, $open:expr) => {
         mod $store {
@@ -442,6 +507,18 @@ macro_rules! user_contract_tests {
             #[test]
             fn sessions_can_be_removed_per_user_and_when_expired() {
                 super::sessions_can_be_removed_per_user_and_when_expired($open);
+            }
+            #[test]
+            fn tokens_are_found_by_hash_and_listed_by_user_then_name() {
+                super::tokens_are_found_by_hash_and_listed_by_user_then_name($open);
+            }
+            #[test]
+            fn token_names_are_unique_per_user() {
+                super::token_names_are_unique_per_user($open);
+            }
+            #[test]
+            fn tokens_are_revoked_by_name_or_by_user() {
+                super::tokens_are_revoked_by_name_or_by_user($open);
             }
         }
     };

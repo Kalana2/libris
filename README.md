@@ -35,6 +35,7 @@ cargo run -- return --loan 1
 | `mcp` | Serve the library to an AI agent over MCP (see below) |
 | `import --from <DIR>`, `export --to <DIR>` | Move a library between JSON files and the database (see below) |
 | `user add <NAME>`, `user list`, `user remove <NAME>` | Manage librarian accounts (see below) |
+| `token create --user U --name N [--read-only]`, `token list`, `token revoke --user U --name N` | Manage API tokens for scripts and agents (see the HTTP API) |
 
 Run `cargo run -- --help` for the options of each command.
 
@@ -145,6 +146,24 @@ of it, and signing out deletes the session, so a copied cookie stops working.
 Without a valid session, library endpoints answer `401`
 `{"error": "unauthenticated"}`. A wrong name or password is `401`
 `invalid_credentials`, without saying which part was wrong.
+
+### API tokens
+
+Scripts and AI agents can't fill in a sign-in form, so they use an API
+token instead. Every request carries it in an `Authorization` header:
+
+```bash
+TOKEN=$(libris token create --user alice --name backup-script)   # shown only once
+curl -H "Authorization: Bearer $TOKEN" localhost:3000/api/books
+libris token list                                         # names, never the tokens
+libris token revoke --user alice --name backup-script     # stops working at once
+```
+
+Tokens start with `lbr_`, act as their user, and last until revoked. Libris
+stores only a SHA-256 hash of each one. A `--read-only` token can read
+everything but gets `403 token_read_only` for any change: give a program only
+the access it needs. If a request has an `Authorization` header that is not a
+valid token, it is refused even if it also carries a valid session cookie.
 
 | Method and path | Body | Success |
 |---|---|---|

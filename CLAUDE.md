@@ -171,6 +171,7 @@ libris/
 │   │   ├── loan.rs            # LoanId, Loan
 │   │   ├── user.rs            # Username, User (Debug hides the password hash)
 │   │   ├── session.rs         # Session: token hash, user, expiry
+│   │   ├── token.rs           # ApiToken: token hash, user, name, read-only
 │   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
 │   ├── repository/
 │   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository, Store
@@ -183,7 +184,7 @@ libris/
 │   ├── service/
 │   │   ├── mod.rs
 │   │   ├── library.rs         # LibraryService
-│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions (login/logout)
+│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions, API tokens
 │   ├── cli/
 │   │   ├── mod.rs             # clap definitions (Cli, TopCommand, Command)
 │   │   └── commands.rs        # execute(): runs a command and returns the text
@@ -192,7 +193,7 @@ libris/
 │   │   └── views.rs           # tool results shaped for a model (JsonSchema)
 │   └── web/                   # HTTP API (axum), in the binary only
 │       ├── mod.rs             # serve(), router() (/api + the built UI), AppState, CORS
-│       ├── auth.rs            # login/logout/me, session cookie, require_session middleware
+│       ├── auth.rs            # login/logout/me, session cookie, bearer tokens, require_auth middleware
 │       ├── handlers.rs        # one async fn per endpoint
 │       ├── dto.rs             # JSON response shapes
 │       ├── error.rs           # ApiError: LibrisError -> status + JSON body
@@ -237,7 +238,7 @@ libris/
 │   ├── service/
 │   │   ├── mod.rs
 │   │   ├── library.rs         # LibraryService
-│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions (login/logout)
+│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions, API tokens
 │   └── cli/
 │       ├── mod.rs
 │       └── commands.rs
@@ -422,7 +423,7 @@ feat(domain): add BookStatus with lend/return rules
 | 35 | Librarian accounts | migration 2, Argon2id hashing, salts, timing, `user` CLI | ✅ Done |
 | 36 | Sessions + login API | cookies, `SameSite`, hashed session tokens, axum middleware | ✅ Done |
 | 37 | Web UI login | auth state on the client, redirect on 401 | ✅ Done |
-| 38 | API tokens | bearer tokens, revocation, least privilege | Planned |
+| 38 | API tokens | bearer tokens, revocation, least privilege | ✅ Done |
 | 39 | MCP over HTTP | streamable HTTP transport behind token auth | Planned |
 | 40 | Audit log (optional) | who did what, written in the same transaction | Planned |
 

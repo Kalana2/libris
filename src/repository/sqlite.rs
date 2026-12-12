@@ -13,13 +13,15 @@ use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, f
 
 use super::records::{BookRecord, LoanRecord, MemberRecord, StatusRecord};
 use super::{
-    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, UserRepository,
+    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, TokenRepository,
+    UserRepository,
 };
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
+use crate::domain::token::ApiToken;
 use crate::domain::user::{User, Username};
 
 /// The schema, one step per entry. Entry `n` moves the database from
@@ -73,6 +75,16 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
 
     CREATE INDEX sessions_by_user ON sessions (user_name);",
+    // 4: API tokens. As with sessions, only the SHA-256 hash is kept. A
+    // user's token names are unique, so a token can be revoked by name.
+    "CREATE TABLE api_tokens (
+        token_hash TEXT    NOT NULL PRIMARY KEY CHECK (length(token_hash) = 64),
+        user_name  TEXT    NOT NULL,
+        name       TEXT    NOT NULL,
+        read_only  INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+        created_at INTEGER NOT NULL,
+        UNIQUE (user_name, name)
+    ) STRICT;",
 ];
 
 /// How long to wait for another process's write to finish. Libris writes
@@ -576,6 +588,93 @@ impl SessionRepository for SqliteStore {
     fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError> {
         self.write("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
             .map_err(storage)?;
+        Ok(())
+    }
+}
+
+const TOKEN_COLUMNS: &str = "token_hash, user_name, name, read_only, created_at";
+
+type TokenRow = (String, String, String, bool, i64);
+
+fn token_row(row: &Row<'_>) -> rusqlite::Result<TokenRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+/// Rebuilds a token from a row, through the domain's checks.
+fn token_from(
+    (hash, user, name, read_only, created_at): TokenRow,
+) -> Result<ApiToken, LibrisError> {
+    ApiToken::new(hash, Username::new(&user)?, &name, read_only, created_at)
+}
+
+impl TokenRepository for SqliteStore {
+    fn add_token(&mut self, token: ApiToken) -> Result<(), LibrisError> {
+        self.write(
+            "INSERT INTO api_tokens (token_hash, user_name, name, read_only, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                token.token_hash(),
+                token.user().as_str(),
+                token.name(),
+                token.read_only(),
+                token.created_at()
+            ],
+        )
+        .map_err(|e| match &e {
+            // The UNIQUE (user_name, name) rule, not the primary key.
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.extended_code.get() == ffi::SQLITE_CONSTRAINT_UNIQUE =>
+            {
+                LibrisError::DuplicateToken(token.user().clone(), token.name().to_string())
+            }
+            _ => storage(e),
+        })?;
+        Ok(())
+    }
+
+    fn get_token(&self, token_hash: &str) -> Result<Option<ApiToken>, LibrisError> {
+        let sql = format!("SELECT {TOKEN_COLUMNS} FROM api_tokens WHERE token_hash = ?1");
+        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let row = statement
+            .query_row([token_hash], token_row)
+            .optional()
+            .map_err(storage)?;
+        row.map(token_from).transpose()
+    }
+
+    fn list_tokens(&self) -> Result<Vec<ApiToken>, LibrisError> {
+        let sql = format!("SELECT {TOKEN_COLUMNS} FROM api_tokens ORDER BY user_name, name");
+        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let rows = statement.query_map([], token_row).map_err(storage)?;
+        rows.map(|row| token_from(row.map_err(storage)?)).collect()
+    }
+
+    fn remove_token(&mut self, user: &Username, name: &str) -> Result<ApiToken, LibrisError> {
+        let sql = format!(
+            "DELETE FROM api_tokens WHERE user_name = ?1 AND name = ?2 RETURNING {TOKEN_COLUMNS}"
+        );
+        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let row = statement
+            .query_row([user.as_str(), name], token_row)
+            .optional()
+            .map_err(storage)?;
+        row.map(token_from)
+            .transpose()?
+            .ok_or_else(|| LibrisError::TokenNotFound(user.clone(), name.to_string()))
+    }
+
+    fn remove_tokens_of(&mut self, user: &Username) -> Result<(), LibrisError> {
+        self.write(
+            "DELETE FROM api_tokens WHERE user_name = ?1",
+            params![user.as_str()],
+        )
+        .map_err(storage)?;
         Ok(())
     }
 }

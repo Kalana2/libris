@@ -227,3 +227,49 @@ fn the_password_is_nowhere_in_the_data_directory() {
         assert!(!found, "the plain password was written to disk");
     }
 }
+
+#[test]
+fn api_tokens_are_managed_from_the_command_line() {
+    let dir = TempDir::new().unwrap();
+    assert!(succeeded(&add_user(
+        dir.path(),
+        "alice",
+        "correct horse battery staple"
+    )));
+
+    let created = run(
+        dir.path(),
+        &[
+            "token",
+            "create",
+            "--user",
+            "alice",
+            "--name",
+            "ci",
+            "--read-only",
+        ],
+    );
+    assert!(succeeded(&created));
+    // stdout is the token alone, so a script can capture it.
+    let token = String::from_utf8_lossy(&created.stdout).trim().to_string();
+    assert!(token.starts_with("lbr_") && token.len() == 68, "{token}");
+    assert!(String::from_utf8_lossy(&created.stderr).contains("shown only this once"));
+
+    // Listed by name, never the token itself.
+    let listed = String::from_utf8_lossy(&run(dir.path(), &["token", "list"]).stdout).to_string();
+    assert!(listed.contains("alice\tci\tread-only"));
+    assert!(!listed.contains(&token[4..]));
+
+    // The token is nowhere in the data directory either.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let found = bytes.windows(64).any(|w| w == &token.as_bytes()[4..]);
+        assert!(!found, "the plain token was written to disk");
+    }
+
+    let revoke = ["token", "revoke", "--user", "alice", "--name", "ci"];
+    assert!(succeeded(&run(dir.path(), &revoke)));
+    assert!(!run(dir.path(), &revoke).status.success());
+    let listed = run(dir.path(), &["token", "list"]);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "no tokens");
+}

@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
 use super::{
-    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, UserRepository,
+    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, TokenRepository,
+    UserRepository,
 };
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
+use crate::domain::token::ApiToken;
 use crate::domain::user::{User, Username};
 
 /// Keeps books, members and loans in `HashMap`s in memory. Data is lost
@@ -22,6 +24,7 @@ pub struct InMemoryStore {
     loans: HashMap<LoanId, Loan>,
     users: HashMap<Username, User>,
     sessions: HashMap<String, Session>,
+    tokens: HashMap<String, ApiToken>,
 }
 
 impl InMemoryStore {
@@ -206,6 +209,50 @@ impl SessionRepository for InMemoryStore {
 
     fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError> {
         self.sessions.retain(|_, session| !session.is_expired(now));
+        Ok(())
+    }
+}
+
+impl TokenRepository for InMemoryStore {
+    fn add_token(&mut self, token: ApiToken) -> Result<(), LibrisError> {
+        let taken = self
+            .tokens
+            .values()
+            .any(|t| t.user() == token.user() && t.name() == token.name());
+        if taken {
+            return Err(LibrisError::DuplicateToken(
+                token.user().clone(),
+                token.name().to_string(),
+            ));
+        }
+        self.tokens.insert(token.token_hash().to_string(), token);
+        Ok(())
+    }
+
+    fn get_token(&self, token_hash: &str) -> Result<Option<ApiToken>, LibrisError> {
+        Ok(self.tokens.get(token_hash).cloned())
+    }
+
+    fn list_tokens(&self) -> Result<Vec<ApiToken>, LibrisError> {
+        let mut tokens: Vec<ApiToken> = self.tokens.values().cloned().collect();
+        tokens.sort_by(|a, b| (a.user(), a.name()).cmp(&(b.user(), b.name())));
+        Ok(tokens)
+    }
+
+    fn remove_token(&mut self, user: &Username, name: &str) -> Result<ApiToken, LibrisError> {
+        let hash = self
+            .tokens
+            .values()
+            .find(|t| t.user() == user && t.name() == name)
+            .map(|t| t.token_hash().to_string())
+            .ok_or_else(|| LibrisError::TokenNotFound(user.clone(), name.to_string()))?;
+        self.tokens
+            .remove(&hash)
+            .ok_or_else(|| LibrisError::TokenNotFound(user.clone(), name.to_string()))
+    }
+
+    fn remove_tokens_of(&mut self, user: &Username) -> Result<(), LibrisError> {
+        self.tokens.retain(|_, token| token.user() != user);
         Ok(())
     }
 }
