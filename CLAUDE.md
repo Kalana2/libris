@@ -204,11 +204,12 @@ libris/
 └── web/                       # the web UI (React + TypeScript, Vite)
     ├── package.json           # scripts: dev, build, check, format
     └── src/
+        ├── queryClient.ts     # the one QueryClient: a 401 anywhere marks the browser signed out
         ├── api/               # typed fetch client (ApiError) and types mirroring dto.rs
         ├── hooks/             # TanStack Query reads, mutations, theme, toasts, overlays
-        ├── lib/               # pure helpers for derived data (views, loan state, dates)
-        ├── components/        # AppShell, Sidebar, tables, drawer, dialogs, ⌘K palette
-        ├── pages/             # Dashboard, Books, Loans/Overdue, Members
+        ├── lib/               # pure helpers (views, loan state, dates, safe sign-in redirects)
+        ├── components/        # AppShell, Sidebar, RequireSignIn, tables, drawer, dialogs, ⌘K palette
+        ├── pages/             # Login, Dashboard, Books, Loans/Overdue, Members
         └── test/              # test setup, renderApp() and a fake API (mockApi)
 ```
 
@@ -420,7 +421,7 @@ feat(domain): add BookStatus with lend/return rules
 | 34 | Switch to SQLite | import/export, WAL + `busy_timeout`, multi-process tests, release v1.4.0 | ✅ Done |
 | 35 | Librarian accounts | migration 2, Argon2id hashing, salts, timing, `user` CLI | ✅ Done |
 | 36 | Sessions + login API | cookies, `SameSite`, hashed session tokens, axum middleware | ✅ Done |
-| 37 | Web UI login | auth state on the client, redirect on 401 | Planned |
+| 37 | Web UI login | auth state on the client, redirect on 401 | ✅ Done |
 | 38 | API tokens | bearer tokens, revocation, least privilege | Planned |
 | 39 | MCP over HTTP | streamable HTTP transport behind token auth | Planned |
 | 40 | Audit log (optional) | who did what, written in the same transaction | Planned |

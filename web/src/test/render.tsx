@@ -1,13 +1,23 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { render } from '@testing-library/react'
 import { RouterProvider, createMemoryRouter } from 'react-router'
 import { vi } from 'vitest'
 
+import { keys } from '../hooks/queries'
+import { createQueryClient } from '../queryClient'
 import { routes } from '../routes'
 
-/** Renders the whole app at `path`, with a fresh cache and no retries. */
-export function renderApp(path = '/') {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+/**
+ * Renders the whole app at `path`, with a fresh cache and no retries.
+ *
+ * By default the cache already knows a librarian is signed in, so the app
+ * shell shows at once, as it does in the browser after the first `/me`.
+ * Pass `{ signedIn: false }` to start from nothing: the app then asks `/me`
+ * itself, which is what the sign-in tests need.
+ */
+export function renderApp(path = '/', { signedIn: startSignedIn = true } = {}) {
+  const client = createQueryClient({ retry: false })
+  if (startSignedIn) client.setQueryData(keys.me, signedIn)
   const router = createMemoryRouter(routes, { initialEntries: [path] })
   const result = render(
     <QueryClientProvider client={client}>
@@ -16,6 +26,9 @@ export function renderApp(path = '/') {
   )
   return { ...result, router }
 }
+
+/** What `/me` answers when signed in, unless a test sets it. */
+export const signedIn = { username: 'librarian' }
 
 /** A response with a specific status, for `mockApi`. */
 export class Reply {
@@ -38,8 +51,13 @@ type Answer = unknown
  * A fake API. Keys are `"/books"` (a GET) or `"POST /books"`, `"DELETE
  * /books/3"` and so on. Anything else answers 404 like the real server.
  * Pass `'offline'` to make every request fail like a stopped server.
+ *
+ * Unless the test says otherwise, a librarian is signed in: `/me` answers
+ * `signedIn`. Pass `'/me': signedOut` to start signed out.
  */
-export function mockApi(responses: Record<string, Answer> | 'offline') {
+export function mockApi(given: Record<string, Answer> | 'offline') {
+  const responses: Record<string, Answer> | 'offline' =
+    given === 'offline' ? given : { '/me': signedIn, ...given }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (responses === 'offline') throw new TypeError('Failed to fetch')
     const method = init?.method ?? 'GET'
@@ -73,3 +91,6 @@ export function requests(fetchMock: ReturnType<typeof mockApi>) {
     return [init?.method ?? 'GET', input, init?.body ? JSON.parse(String(init.body)) : undefined] as const
   })
 }
+
+/** The server's answer when there is no valid session. */
+export const signedOut = new Reply(401, { error: 'unauthenticated', message: 'sign in first' })

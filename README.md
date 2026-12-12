@@ -99,6 +99,10 @@ A browser interface for everything the CLI does, in React and TypeScript
 - **Members:** each member's open loans against their limit.
 - **⌘K / Ctrl+K:** a command palette to jump anywhere, open any book, or start
   an action.
+- **Sign-in:** a librarian signs in with an account from `libris user add`;
+  the sidebar shows who is signed in, with a sign-out button. A visitor who is
+  not signed in (or whose 12-hour session ran out) lands on the sign-in page
+  and returns to the page they wanted afterwards.
 
 `libris serve` serves the built UI from `web/dist` at `/` (change it with
 `--web-dir`). Without a build it serves the API only and says so. The UI only

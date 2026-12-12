@@ -4,11 +4,12 @@
 
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 
-import { api } from '../api/client'
+import { ApiError, api } from '../api/client'
 
 /** Cache keys. Writes (Lesson 23) refresh data by invalidating these. */
 export const keys = {
   health: ['health'] as const,
+  me: ['me'] as const,
   books: (q = '') => ['books', q] as const,
   members: ['members'] as const,
   loans: ['loans'] as const,
@@ -17,6 +18,34 @@ export const keys = {
 
 export function useHealth() {
   return useQuery({ queryKey: keys.health, queryFn: api.health, retry: false })
+}
+
+/**
+ * Who is signed in: the user, or `null` when nobody is (the server answered
+ * 401). Kept separate from an error, so "signed out" is an ordinary state
+ * the app routes on, while "server unreachable" stays an error.
+ */
+export function useMe() {
+  return useQuery({
+    queryKey: keys.me,
+    queryFn: async () => {
+      try {
+        return await api.me()
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) return null
+        throw error
+      }
+    },
+    retry: false,
+    // Only a sign-in, a sign-out or a 401 changes it; see `queryClient.ts`.
+    staleTime: Infinity,
+    // By default, every component that mounts retries a failed query. With
+    // the server down that loops: the retry makes the query pending again,
+    // `RequireSignIn` hides the app, the retry fails, the app (and the
+    // sidebar's `useMe`) mounts again, and so on, thousands of requests a
+    // second. A failed "who am I" is retried by a sign-in or a reload instead.
+    retryOnMount: false,
+  })
 }
 
 export function useBooks(q = '') {

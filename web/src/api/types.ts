@@ -71,3 +71,14 @@ export interface NewLoan {
   member_id: number
   date?: string
 }
+
+/** `Me` in `src/web/auth.rs`: who is signed in. */
+export interface Me {
+  username: string
+}
+
+/** Body of `POST /api/login`. */
+export interface Credentials {
+  username: string
+  password: string
+}

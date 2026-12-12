@@ -4,10 +4,11 @@
 // correct; this library is small enough that precise invalidation would be
 // premature optimisation.
 
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { type Query, useMutation, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../api/client'
-import type { NewBook, NewLoan, NewMember } from '../api/types'
+import type { Credentials, NewBook, NewLoan, NewMember } from '../api/types'
+import { keys } from './queries'
 
 function useLibraryMutation<TArgs, TResult>(write: (args: TArgs) => Promise<TResult>) {
   const client = useQueryClient()
@@ -25,6 +26,45 @@ export const useRepair = () => useLibraryMutation((id: number) => api.repair(id)
 export const useAddMember = () => useLibraryMutation((member: NewMember) => api.addMember(member))
 export const useLend = () => useLibraryMutation((loan: NewLoan) => api.lend(loan))
 export const useReturn = () => useLibraryMutation((loanId: number) => api.returnLoan(loanId))
+
+/**
+ * Every cached query except "who is signed in". That one is updated in place
+ * instead: removing it would detach the `useMe` already on screen (it would
+ * keep watching the removed entry and never see the change).
+ */
+const notMe = (query: Query) => query.queryKey[0] !== keys.me[0]
+
+/**
+ * Signs in. Whatever another account left in the cache is dropped first, so
+ * nothing from a previous session can show up, then the new user is stored
+ * as "me", which lets `RequireSignIn` through.
+ */
+export function useLogin() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (credentials: Credentials) => api.login(credentials),
+    onSuccess: (me) => {
+      client.removeQueries({ predicate: notMe })
+      client.setQueryData(keys.me, me)
+    },
+  })
+}
+
+/**
+ * Signs out: the server ends the session, and this browser forgets every
+ * cached book, member and loan. Done even if the request fails (say, the
+ * server is down), so the screen never keeps showing library data.
+ */
+export function useLogout() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.logout(),
+    onSettled: () => {
+      client.removeQueries({ predicate: notMe })
+      client.setQueryData(keys.me, null)
+    },
+  })
+}
 
 /** What a bulk action can do to many books at once. */
 export type BulkAction = 'markDamaged' | 'markLost' | 'removeBook'
