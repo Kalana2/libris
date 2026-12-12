@@ -176,6 +176,12 @@ pub enum Command {
         #[arg(long)]
         date: Option<NaiveDate>,
     },
+    /// Show the audit log: who changed what, and when, newest first
+    Activity {
+        /// How many changes to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Return a loaned book
     Return {
         /// ID of the loan

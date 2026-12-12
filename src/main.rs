@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use cli::{Cli, Command, TokenCommand, TopCommand, UserCommand, commands};
 use libris::LibrisError;
+use libris::domain::event::{Actor, Origin};
 use libris::repository::json::JsonStore;
 use libris::repository::sqlite::SqliteStore;
 use libris::repository::transfer::copy_all;
@@ -40,8 +41,10 @@ fn open_library(data_dir: &Path) -> Result<LibraryService<SqliteStore>, LibrisEr
 
 fn run_command(data_dir: &Path, command: Command) -> Result<String, LibrisError> {
     let mut service = open_library(data_dir)?;
-    let today = chrono::Local::now().date_naive();
-    commands::execute(&mut service, command, today)
+    let now = chrono::Local::now();
+    // Someone at this machine's command line: the audit log says so.
+    let origin = Origin::new(Actor::CommandLine, now.timestamp());
+    commands::execute(&mut service, command, &origin, now.date_naive())
 }
 
 /// `libris import --from <dir>`: JSON files into the database.
@@ -56,10 +59,11 @@ fn import(data_dir: &Path, from: &Path) -> Result<String, LibrisError> {
     let database = database_path(data_dir);
     let copied = copy_all(&source, &mut SqliteStore::open(&database)?)?;
     Ok(format!(
-        "imported {} books, {} members and {} loans from {} into {}",
+        "imported {} books, {} members, {} loans and {} events from {} into {}",
         copied.books,
         copied.members,
         copied.loans,
+        copied.events,
         from.display(),
         database.display()
     ))
@@ -71,10 +75,11 @@ fn export(data_dir: &Path, to: &Path) -> Result<String, LibrisError> {
     let source = SqliteStore::open(&database)?;
     let copied = copy_all(&source, &mut JsonStore::open(to)?)?;
     Ok(format!(
-        "exported {} books, {} members and {} loans from {} to {}",
+        "exported {} books, {} members, {} loans and {} events from {} to {}",
         copied.books,
         copied.members,
         copied.loans,
+        copied.events,
         database.display(),
         to.display()
     ))

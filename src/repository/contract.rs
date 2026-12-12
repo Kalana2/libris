@@ -13,6 +13,7 @@ use chrono::NaiveDate;
 use super::{SessionRepository, Store, TokenRepository, UserRepository};
 use crate::domain::book::{Book, BookId, BookStatus};
 use crate::domain::error::LibrisError;
+use crate::domain::event::{Action, Actor, Event, Origin};
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
@@ -270,6 +271,45 @@ fn a_failed_inner_transaction_keeps_the_outer_writes<S: Store>(mut store: S) {
     assert_eq!(book_ids(&store), vec![1, 3]);
 }
 
+fn event(at: i64, action: Action) -> Event {
+    Event::new(
+        &Origin::new(Actor::CommandLine, at),
+        action,
+        format!("book {at}"),
+    )
+}
+
+fn events_are_listed_newest_first_up_to_a_limit<S: Store>(mut store: S) {
+    assert!(store.list_events(10).unwrap().is_empty());
+    for at in 1..=3 {
+        store.add_event(event(at, Action::BookAdded)).unwrap();
+    }
+    let times: Vec<i64> = store
+        .list_events(2)
+        .unwrap()
+        .iter()
+        .map(|e| e.at())
+        .collect();
+    assert_eq!(times, vec![3, 2]);
+    assert_eq!(
+        store.list_events(10).unwrap()[0],
+        event(3, Action::BookAdded)
+    );
+}
+
+fn a_failed_transaction_undoes_its_events_too<S: Store>(mut store: S) {
+    store.add_event(event(1, Action::BookAdded)).unwrap();
+    let result: Result<(), LibrisError> = store.transaction(|s| {
+        s.add_event(event(2, Action::BookLost))?;
+        Err(LibrisError::BookLost)
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        store.list_events(10).unwrap(),
+        vec![event(1, Action::BookAdded)]
+    );
+}
+
 fn the_store_works_after_a_failed_transaction<S: Store>(mut store: S) {
     let failed: Result<(), LibrisError> = store.transaction(|s| {
         s.add_book(book(1))?;
@@ -300,7 +340,9 @@ macro_rules! contract_tests {
             a_failed_transaction_undoes_every_write,
             a_successful_transaction_keeps_every_write,
             a_failed_inner_transaction_keeps_the_outer_writes,
-            the_store_works_after_a_failed_transaction
+            the_store_works_after_a_failed_transaction,
+            events_are_listed_newest_first_up_to_a_limit,
+            a_failed_transaction_undoes_its_events_too
         );
     };
     (@each $store:ident, $open:expr, $($test:ident),+) => {

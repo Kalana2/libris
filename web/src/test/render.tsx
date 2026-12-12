@@ -52,12 +52,12 @@ type Answer = unknown
  * /books/3"` and so on. Anything else answers 404 like the real server.
  * Pass `'offline'` to make every request fail like a stopped server.
  *
- * Unless the test says otherwise, a librarian is signed in: `/me` answers
- * `signedIn`. Pass `'/me': signedOut` to start signed out.
+ * Unless the test says otherwise, a librarian is signed in (`/me` answers
+ * `signedIn`) and the audit log is empty (`/events?limit=8` answers `[]`). Pass `'/me': signedOut` to start signed out.
  */
 export function mockApi(given: Record<string, Answer> | 'offline') {
   const responses: Record<string, Answer> | 'offline' =
-    given === 'offline' ? given : { '/me': signedIn, ...given }
+    given === 'offline' ? given : { '/me': signedIn, '/events?limit=8': [], ...given }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (responses === 'offline') throw new TypeError('Failed to fetch')
     const method = init?.method ?? 'GET'

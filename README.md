@@ -31,6 +31,7 @@ cargo run -- return --loan 1
 | `add-member`, `list-members` | Manage members |
 | `lend`, `return` | Lend a book to a member and take it back (`--date YYYY-MM-DD` overrides today) |
 | `overdue` | List open loans past their due date, most overdue first |
+| `activity [--limit N]` | The audit log: who changed what, and when, newest first |
 | `serve` | Start the HTTP API and the web UI (see below) |
 | `mcp` | Serve the library to an AI agent over MCP (see below) |
 | `import --from <DIR>`, `export --to <DIR>` | Move a library between JSON files and the database (see below) |
@@ -68,6 +69,17 @@ by hand (into a directory with no library yet):
 libris --data-dir data export --to backup-2026-12-11
 ```
 
+### The audit log
+
+Every change (adding, lending, returning, marking lost or damaged,
+repairing, removing) records who made it and when, in the same database
+transaction as the change itself, so the log can never miss a change or
+record one that did not happen. The actor is the signed-in librarian, a
+librarian's API token (`alice (token "backup")`), `command line`, or `local
+MCP agent`. Read it with `libris activity`, `GET /api/events`, the
+`recent_activity` MCP tool, or the dashboard. `export` and `import` carry it
+along (`events.json`).
+
 ### Librarian accounts
 
 ```bash
@@ -100,6 +112,8 @@ A browser interface for everything the CLI does, in React and TypeScript
 - **Members:** each member's open loans against their limit.
 - **⌘K / Ctrl+K:** a command palette to jump anywhere, open any book, or start
   an action.
+- **Recent activity:** the dashboard lists the latest changes and who made
+  them, from the audit log.
 - **Sign-in:** a librarian signs in with an account from `libris user add`;
   the sidebar shows who is signed in, with a sign-out button. A visitor who is
   not signed in (or whose 12-hour session ran out) lands on the sign-in page
@@ -171,6 +185,7 @@ valid token, it is refused even if it also carries a valid session cookie.
 | `POST /api/login` (no sign-in needed) | `{"username", "password"}` | `200` + session cookie |
 | `POST /api/logout` | | `204` |
 | `GET /api/me` | | `200` `{"username"}`, or `401` |
+| `GET /api/events` (`?limit=N`, default 20, at most 200) | | `200` the audit log, newest first: `{"at", "actor", "action", "subject"}` |
 | `GET /api/books` (`?q=text` to search) | | `200` list |
 | `GET /api/books/{id}` | | `200` |
 | `POST /api/books` | `{"id", "title", "author", "year", "pages"}` | `201` |
@@ -248,6 +263,7 @@ chase first?"* or *"Lend Dune to Alice."*
 | `get_book` | One book with its full loan history | read-only |
 | `list_loans` | Open, overdue, returned or all loans, with titles, names and days late (`as_of` for another date) | read-only |
 | `list_members` | Members with their open and overdue loans | read-only |
+| `recent_activity` | The audit log: who changed what, and when | read-only |
 | `add_book`, `add_member` | Add one (the next free ID if none is given) | write |
 | `lend_book`, `return_loan` | Lend for 14 days; return | write |
 | `mark_book_damaged`, `repair_book` | Change a book's condition | write |

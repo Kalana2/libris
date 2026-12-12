@@ -6,6 +6,7 @@ import type {
   Book,
   Credentials,
   Health,
+  LibraryEvent,
   Loan,
   Me,
   Member,
@@ -91,6 +92,7 @@ export const api = {
   members: () => request<Member[]>('GET', '/members'),
   loans: () => request<Loan[]>('GET', '/loans'),
   overdue: (date?: string) => request<OverdueLoan[]>('GET', `/loans/overdue${query({ date })}`),
+  events: (limit: number) => request<LibraryEvent[]>('GET', `/events${query({ limit: String(limit) })}`),
 
   addBook: (book: NewBook) => request<Book>('POST', '/books', book),
   removeBook: (id: number) => request<void>('DELETE', `/books/${id}`),

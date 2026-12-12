@@ -142,13 +142,19 @@ fn import_then_export_gives_back_the_same_files() {
             .unwrap();
         let mut service = LibraryService::new(json);
         let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        service.lend_book(BookId(1), MemberId(1), today).unwrap();
+        let by = libris::domain::event::Origin::new(libris::domain::event::Actor::CommandLine, 0);
+        service
+            .lend_book(&by, BookId(1), MemberId(1), today)
+            .unwrap();
     }
 
     let from = old.path().to_str().unwrap();
     let imported = run(data.path(), &["import", "--from", from]);
     assert!(succeeded(&imported));
-    assert!(String::from_utf8_lossy(&imported.stdout).contains("1 books, 1 members and 1 loans"));
+    assert!(
+        String::from_utf8_lossy(&imported.stdout)
+            .contains("1 books, 1 members, 1 loans and 1 events")
+    );
 
     // Importing twice would merge two libraries: refused, nothing changes.
     let again = run(data.path(), &["import", "--from", from]);
@@ -157,7 +163,8 @@ fn import_then_export_gives_back_the_same_files() {
 
     let to = backup.path().to_str().unwrap();
     assert!(succeeded(&run(data.path(), &["export", "--to", to])));
-    for file in ["books.json", "members.json", "loans.json"] {
+    // The audit log (the lend, above) goes along too.
+    for file in ["books.json", "members.json", "loans.json", "events.json"] {
         let before = std::fs::read_to_string(old.path().join(file)).unwrap();
         let after = std::fs::read_to_string(backup.path().join(file)).unwrap();
         assert_eq!(before, after, "{file} changed on the way through");
@@ -272,4 +279,25 @@ fn api_tokens_are_managed_from_the_command_line() {
     assert!(!run(dir.path(), &revoke).status.success());
     let listed = run(dir.path(), &["token", "list"]);
     assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "no tokens");
+}
+
+#[test]
+fn the_command_line_shows_the_audit_log() {
+    let dir = TempDir::new().unwrap();
+    assert!(succeeded(
+        &add_book(dir.path(), "1").wait_with_output().unwrap()
+    ));
+    assert!(succeeded(&run(dir.path(), &["mark-damaged", "--id", "1"])));
+
+    let output = run(dir.path(), &["activity", "--limit", "5"]);
+    assert!(succeeded(&output));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    // Newest first, each naming who did it.
+    assert!(
+        lines[0].contains("command line  book.damaged  book 1 \"Dune\""),
+        "{text}"
+    );
+    assert!(lines[1].contains("command line  book.added"), "{text}");
 }

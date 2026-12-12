@@ -14,6 +14,7 @@ export const keys = {
   members: ['members'] as const,
   loans: ['loans'] as const,
   overdue: (date = '') => ['overdue', date] as const,
+  events: (limit: number) => ['events', limit] as const,
 }
 
 export function useHealth() {
@@ -68,4 +69,9 @@ export function useLoans() {
 
 export function useOverdue(date = '') {
   return useQuery({ queryKey: keys.overdue(date), queryFn: () => api.overdue(date) })
+}
+
+/** The newest `limit` changes from the audit log. Refreshed after every write. */
+export function useEvents(limit: number) {
+  return useQuery({ queryKey: keys.events(limit), queryFn: () => api.events(limit) })
 }

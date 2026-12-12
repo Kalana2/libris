@@ -9,12 +9,16 @@ import { Button } from '../components/Button'
 import { LendDialog } from '../components/LendDialog'
 import { PageHeader } from '../components/PageHeader'
 import { ReturnButton } from '../components/ReturnButton'
-import { useBooks, useLoans, useMembers, useOverdue } from '../hooks/queries'
+import { useBooks, useEvents, useLoans, useMembers, useOverdue } from '../hooks/queries'
+import { timeAgo, verb } from '../lib/activity'
 import { VIEWS, countByView } from '../lib/books'
 import { daysBetween, formatDate, todayIso } from '../lib/format'
 
 /** How far ahead "Due this week" looks. */
 const DUE_SOON_DAYS = 7
+
+/** How many changes the Recent activity card shows. */
+const ACTIVITY_SHOWN = 8
 
 function greeting(hour: number): string {
   if (hour < 12) return 'Good morning'
@@ -32,6 +36,7 @@ export function DashboardPage() {
   const loans = useLoans()
   const overdue = useOverdue()
   const members = useMembers()
+  const events = useEvents(ACTIVITY_SHOWN)
   const navigate = useNavigate()
   const [dialog, setDialog] = useState<'add' | 'lend' | null>(null)
 
@@ -133,26 +138,56 @@ export function DashboardPage() {
             </Card>
           </div>
 
-          <Card title="Collection" count={total} link="/books">
-            <ul className="flex flex-col gap-3 px-5 py-4">
-              {VIEWS.filter((v) => v.id !== 'all').map(({ id, label }) => (
-                <li key={id}>
-                  <Link to={`/books?view=${id}`} className="group flex flex-col gap-1.5">
-                    <span className="flex justify-between text-[13px]">
-                      <span className="text-fg-muted group-hover:text-fg">{label}</span>
-                      <span className="font-mono text-fg">{counts[id]}</span>
-                    </span>
-                    <span className="h-1.5 overflow-hidden rounded-full bg-subtle">
-                      <span
-                        className="block h-full rounded-full bg-fg/70"
-                        style={{ width: total ? `${(counts[id] / total) * 100}%` : 0 }}
-                      />
-                    </span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </Card>
+          <div className="flex flex-col gap-6">
+            <Card title="Collection" count={total} link="/books">
+              <ul className="flex flex-col gap-3 px-5 py-4">
+                {VIEWS.filter((v) => v.id !== 'all').map(({ id, label }) => (
+                  <li key={id}>
+                    <Link to={`/books?view=${id}`} className="group flex flex-col gap-1.5">
+                      <span className="flex justify-between text-[13px]">
+                        <span className="text-fg-muted group-hover:text-fg">{label}</span>
+                        <span className="font-mono text-fg">{counts[id]}</span>
+                      </span>
+                      <span className="h-1.5 overflow-hidden rounded-full bg-subtle">
+                        <span
+                          className="block h-full rounded-full bg-fg/70"
+                          style={{ width: total ? `${(counts[id] / total) * 100}%` : 0 }}
+                        />
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+
+            <Card title="Recent activity" count={events.data?.length ?? 0}>
+              {events.isError ? (
+                <Empty>Activity is unavailable right now.</Empty>
+              ) : (events.data ?? []).length === 0 ? (
+                <Empty>No changes yet.</Empty>
+              ) : (
+                <ol className="flex flex-col">
+                  {(events.data ?? []).map((event, index) => (
+                    <li
+                      key={`${event.at}-${index}`}
+                      className="flex gap-2.5 border-b border-line px-5 py-2.5 last:border-b-0"
+                    >
+                      <Avatar name={event.actor} size={20} />
+                      <div className="flex min-w-0 flex-col gap-0.5">
+                        <p className="text-[13px] leading-snug">
+                          <span className="font-medium">{event.actor}</span> {verb(event.action)}{' '}
+                          <span className="text-fg-muted">{event.subject}</span>
+                        </p>
+                        <time dateTime={event.at} className="text-xs text-fg-subtle">
+                          {timeAgo(event.at, now)}
+                        </time>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </Card>
+          </div>
         </div>
       </div>
 
@@ -202,7 +237,8 @@ function Card({
   title: string
   count: number
   danger?: boolean
-  link: string
+  /** Where "View all" goes; leave out for a card without a full page. */
+  link?: string
   children: ReactNode
 }) {
   return (
@@ -214,12 +250,14 @@ function Card({
         >
           {count}
         </span>
-        <Link
-          to={link}
-          className="ml-auto rounded-md px-3 py-1.5 text-[13px] text-fg-muted hover:bg-hover hover:text-fg"
-        >
-          View all
-        </Link>
+        {link && (
+          <Link
+            to={link}
+            className="ml-auto rounded-md px-3 py-1.5 text-[13px] text-fg-muted hover:bg-hover hover:text-fg"
+          >
+            View all
+          </Link>
+        )}
       </header>
       {children}
     </section>

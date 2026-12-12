@@ -6,6 +6,7 @@
 
 use chrono::NaiveDate;
 use libris::domain::book::{Book, BookStatus};
+use libris::domain::event::Event;
 use libris::domain::loan::Loan;
 use libris::domain::member::Member;
 use schemars::JsonSchema;
@@ -213,4 +214,38 @@ pub struct MemberList {
 pub struct RemovedBook {
     pub id: u32,
     pub title: String,
+}
+
+/// One change from the audit log.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ActivityView {
+    /// When it happened, in UTC (RFC 3339, such as 2026-12-12T09:30:00Z).
+    pub at: String,
+    /// Who did it: a librarian's username, a username with the API token
+    /// they used, "command line" or "local MCP agent".
+    pub actor: String,
+    /// What happened, such as book.lent, book.lost or member.added.
+    pub action: String,
+    /// What it happened to, such as book 7 "Dune" to member 2 "Alice".
+    pub subject: String,
+}
+
+impl From<&Event> for ActivityView {
+    fn from(event: &Event) -> Self {
+        Self {
+            at: chrono::DateTime::from_timestamp(event.at(), 0)
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_default(),
+            actor: event.actor().to_string(),
+            action: event.action().as_str().to_string(),
+            subject: event.subject().to_string(),
+        }
+    }
+}
+
+/// The result of `recent_activity`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ActivityList {
+    /// Newest first.
+    pub events: Vec<ActivityView>,
 }

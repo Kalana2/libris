@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use axum::http::request::Parts;
 use chrono::NaiveDate;
 use libris::domain::book::{Book, BookId, BookStatus};
+use libris::domain::event::{Actor, Origin};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
 use libris::repository::Store;
@@ -30,7 +31,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
+    CallToolRequestParams, CallToolResponse, Extensions, Implementation, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
@@ -43,15 +44,16 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use views::{
-    BookDetails, BookList, BookView, Borrower, LibrarySummary, LoanList, LoanStatus, LoanView,
-    MemberList, MemberView, RemovedBook, Status,
+    ActivityList, ActivityView, BookDetails, BookList, BookView, Borrower, LibrarySummary,
+    LoanList, LoanStatus, LoanView, MemberList, MemberView, RemovedBook, Status,
 };
 
 /// What an agent is told about this server when it connects.
 const INSTRUCTIONS: &str = "Libris manages a small library: books, members and loans. \
 Start with library_summary for an overview. Use search_books to find books (by text and/or \
 status), get_book for one book's details and loan history, list_loans for who has what and \
-what is overdue, and list_members for borrowers. IDs in results can be passed to other tools. \
+what is overdue, list_members for borrowers, and recent_activity for who changed what and \
+when. IDs in results can be passed to other tools. \
 To change the library use add_book, add_member, lend_book, return_loan, mark_book_damaged, \
 repair_book, mark_book_lost and remove_book; the library enforces its own rules and explains \
 any refusal. Marking a book lost and removing a book cannot be undone: confirm with the user \
@@ -123,6 +125,14 @@ pub struct ListLoans {
     #[serde(default)]
     pub as_of: Option<NaiveDate>,
     /// Return at most this many loans (default 25, at most 100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Arguments of `recent_activity`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RecentActivity {
+    /// Return at most this many changes (default 25, at most 100).
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -480,6 +490,29 @@ right now, and how many of those are overdue.",
         Ok(Json(MemberList { members }))
     }
 
+    #[tool(
+        description = "The audit log: the most recent changes to the library, newest first, \
+with who made each one and when. Use it for questions like \"who marked this book lost?\" or \
+\"what happened today?\".",
+        annotations(
+            title = "Recent activity",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn recent_activity(
+        &self,
+        Parameters(args): Parameters<RecentActivity>,
+    ) -> Result<Json<ActivityList>, String> {
+        let events = self
+            .lock()
+            .recent_events(clamp_limit(args.limit))
+            .map_err(|e| e.to_string())?;
+        Ok(Json(ActivityList {
+            events: events.iter().map(ActivityView::from).collect(),
+        }))
+    }
+
     // -----------------------------------------------------------------------
     // Writes. Each one calls a `LibraryService` method, which enforces every
     // rule; a refusal comes back as a tool error with the service's reason.
@@ -499,6 +532,7 @@ right now, and how many of those are overdue.",
     async fn add_book(
         &self,
         Parameters(args): Parameters<AddBook>,
+        extensions: Extensions,
     ) -> Result<Json<BookView>, String> {
         let mut service = self.lock();
         let id = match args.id {
@@ -517,7 +551,9 @@ right now, and how many of those are overdue.",
             .pages(args.pages)
             .build()
             .map_err(|e| e.to_string())?;
-        service.add_book(book).map_err(|e| e.to_string())?;
+        service
+            .add_book(&origin(&extensions), book)
+            .map_err(|e| e.to_string())?;
         let book = service.get_book(BookId(id)).map_err(|e| e.to_string())?;
         Ok(Json(book_view(&service, &book)?))
     }
@@ -535,6 +571,7 @@ right now, and how many of those are overdue.",
     async fn add_member(
         &self,
         Parameters(args): Parameters<AddMember>,
+        extensions: Extensions,
     ) -> Result<Json<MemberView>, String> {
         let mut service = self.lock();
         let id = match args.id {
@@ -545,7 +582,9 @@ right now, and how many of those are overdue.",
             }
         };
         let member = Member::new(MemberId(id), args.name, args.email).map_err(|e| e.to_string())?;
-        service.add_member(member).map_err(|e| e.to_string())?;
+        service
+            .add_member(&origin(&extensions), member)
+            .map_err(|e| e.to_string())?;
         let view = service
             .list_members()
             .map_err(|e| e.to_string())?
@@ -570,10 +609,12 @@ date. Returns the new loan; its loan_id is needed to return the book.",
     async fn lend_book(
         &self,
         Parameters(args): Parameters<LendBook>,
+        extensions: Extensions,
     ) -> Result<Json<LoanView>, String> {
         let mut service = self.lock();
         let id = service
             .lend_book(
+                &origin(&extensions),
                 BookId(args.book_id),
                 MemberId(args.member_id),
                 args.date.unwrap_or_else(today),
@@ -595,11 +636,12 @@ date. Returns the new loan; its loan_id is needed to return the book.",
     async fn return_loan(
         &self,
         Parameters(args): Parameters<ReturnLoan>,
+        extensions: Extensions,
     ) -> Result<Json<LoanView>, String> {
         let mut service = self.lock();
         let id = LoanId(args.loan_id);
         service
-            .return_book(id, args.date.unwrap_or_else(today))
+            .return_book(&origin(&extensions), id, args.date.unwrap_or_else(today))
             .map_err(|e| e.to_string())?;
         Ok(Json(loan_view(&service, id)?))
     }
@@ -618,8 +660,10 @@ must be returned first.",
     async fn mark_book_damaged(
         &self,
         Parameters(args): Parameters<BookRef>,
+        extensions: Extensions,
     ) -> Result<Json<BookView>, String> {
-        self.change_book(args.book_id, |s, id| s.mark_book_damaged(id))
+        let by = origin(&extensions);
+        self.change_book(args.book_id, |s, id| s.mark_book_damaged(&by, id))
     }
 
     #[tool(
@@ -635,8 +679,10 @@ must be returned first.",
     async fn repair_book(
         &self,
         Parameters(args): Parameters<BookRef>,
+        extensions: Extensions,
     ) -> Result<Json<BookView>, String> {
-        self.change_book(args.book_id, |s, id| s.repair_book(id))
+        let by = origin(&extensions);
+        self.change_book(args.book_id, |s, id| s.repair_book(&by, id))
     }
 
     #[tool(
@@ -653,8 +699,10 @@ book on loan must be returned first.",
     async fn mark_book_lost(
         &self,
         Parameters(args): Parameters<BookRef>,
+        extensions: Extensions,
     ) -> Result<Json<BookView>, String> {
-        self.change_book(args.book_id, |s, id| s.mark_book_lost(id))
+        let by = origin(&extensions);
+        self.change_book(args.book_id, |s, id| s.mark_book_lost(&by, id))
     }
 
     #[tool(
@@ -671,16 +719,31 @@ with the user first. A book on loan cannot be removed.",
     async fn remove_book(
         &self,
         Parameters(args): Parameters<BookRef>,
+        extensions: Extensions,
     ) -> Result<Json<RemovedBook>, String> {
         let book = self
             .lock()
-            .remove_book(BookId(args.book_id))
+            .remove_book(&origin(&extensions), BookId(args.book_id))
             .map_err(|e| e.to_string())?;
         Ok(Json(RemovedBook {
             id: book.id().0,
             title: book.title().to_string(),
         }))
     }
+}
+
+/// Who is calling a tool, for the audit log. Over HTTP the web layer puts the
+/// signed-in actor (a librarian or one of their tokens) on the request, and
+/// rmcp passes the request's `Parts` to the tool in its `Extensions` (a tool
+/// asks for them by taking an `Extensions` argument). Over stdio there is no HTTP
+/// request: the caller is an agent started on this machine.
+fn origin(extensions: &Extensions) -> Origin {
+    let actor = extensions
+        .get::<Parts>()
+        .and_then(|parts| parts.extensions.get::<Actor>())
+        .cloned()
+        .unwrap_or(Actor::LocalAgent);
+    Origin::new(actor, chrono::Utc::now().timestamp())
 }
 
 /// Put on an HTTP request by the web layer when it was made with a read-only
@@ -815,6 +878,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who makes the changes when a test sets up a library directly.
+    fn by() -> Origin {
+        Origin::new(Actor::CommandLine, 1_800_000_000)
+    }
     use chrono::NaiveDate;
     use libris::domain::book::{Book, BookId};
     use libris::domain::member::{Member, MemberId};
@@ -840,17 +908,27 @@ mod tests {
     fn server() -> TestServer {
         let mut s = LibraryService::new(InMemoryStore::new());
         for (id, title) in [(1, "Dune"), (2, "Emma"), (3, "Sapiens")] {
-            s.add_book(book(id, title)).unwrap();
+            s.add_book(&by(), book(id, title)).unwrap();
         }
-        s.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
-            .unwrap();
+        s.add_member(
+            &by(),
+            Member::new(MemberId(1), "Alice", "alice@example.com").unwrap(),
+        )
+        .unwrap();
         let long_ago = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
-        s.lend_book(BookId(1), MemberId(1), long_ago).unwrap();
-        // Emma was lent and returned once, so it has history but is available.
-        let emma_loan = s.lend_book(BookId(2), MemberId(1), long_ago).unwrap();
-        s.return_book(emma_loan, NaiveDate::from_ymd_opt(2020, 1, 5).unwrap())
+        s.lend_book(&by(), BookId(1), MemberId(1), long_ago)
             .unwrap();
-        s.mark_book_damaged(BookId(3)).unwrap();
+        // Emma was lent and returned once, so it has history but is available.
+        let emma_loan = s
+            .lend_book(&by(), BookId(2), MemberId(1), long_ago)
+            .unwrap();
+        s.return_book(
+            &by(),
+            emma_loan,
+            NaiveDate::from_ymd_opt(2020, 1, 5).unwrap(),
+        )
+        .unwrap();
+        s.mark_book_damaged(&by(), BookId(3)).unwrap();
         LibrisServer::new(s)
     }
 
@@ -962,6 +1040,7 @@ mod tests {
             "get_book",
             "list_loans",
             "list_members",
+            "recent_activity",
         ] {
             assert_eq!(hints(name).0, Some(true), "{name}");
         }
@@ -980,7 +1059,7 @@ mod tests {
         for name in ["mark_book_lost", "remove_book"] {
             assert_eq!(hints(name), (Some(false), Some(true)), "{name}");
         }
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
 
         let summary = tools
             .iter()
@@ -991,6 +1070,24 @@ mod tests {
             summary["outputSchema"]["properties"]["overdue_loans"]["description"],
             "Loans past their due date and not yet returned."
         );
+    }
+
+    #[tokio::test]
+    async fn recent_activity_shows_who_changed_what_newest_first() {
+        let s = server();
+        s.mark_book_damaged(Parameters(BookRef { book_id: 3 }), Extensions::default())
+            .await
+            .unwrap();
+        let Json(activity) = s
+            .recent_activity(Parameters(RecentActivity { limit: Some(2) }))
+            .await
+            .unwrap();
+        assert_eq!(activity.events.len(), 2);
+        let newest = &activity.events[0];
+        assert_eq!(newest.action, "book.damaged");
+        // Called directly, as over stdio: no HTTP request, so a local agent.
+        assert_eq!(newest.actor, "local MCP agent");
+        assert!(newest.subject.starts_with("book 3 "), "{}", newest.subject);
     }
 
     #[tokio::test]
@@ -1149,7 +1246,10 @@ mod tests {
             year: 2021,
             pages: 476,
         };
-        let Json(book) = s.add_book(Parameters(args)).await.unwrap();
+        let Json(book) = s
+            .add_book(Parameters(args), Extensions::default())
+            .await
+            .unwrap();
         assert_eq!((book.id, book.status), (4, Status::Available));
 
         let zero_pages = AddBook {
@@ -1159,7 +1259,10 @@ mod tests {
             year: 2000,
             pages: 0,
         };
-        let Err(error) = s.add_book(Parameters(zero_pages)).await else {
+        let Err(error) = s
+            .add_book(Parameters(zero_pages), Extensions::default())
+            .await
+        else {
             panic!("a book with zero pages must be refused");
         };
         assert_eq!(error, "book must have at least one page");
@@ -1173,7 +1276,10 @@ mod tests {
             name: "Nimal".into(),
             email: "nimal@example.com".into(),
         };
-        let Json(member) = s.add_member(Parameters(ok)).await.unwrap();
+        let Json(member) = s
+            .add_member(Parameters(ok), Extensions::default())
+            .await
+            .unwrap();
         assert_eq!((member.id, member.borrow_limit), (2, 3));
 
         let bad = AddMember {
@@ -1181,7 +1287,7 @@ mod tests {
             name: "Kasun".into(),
             email: "nope".into(),
         };
-        let Err(error) = s.add_member(Parameters(bad)).await else {
+        let Err(error) = s.add_member(Parameters(bad), Extensions::default()).await else {
             panic!("an email without @ must be refused");
         };
         assert_eq!(error, "email must contain '@'");
@@ -1195,7 +1301,10 @@ mod tests {
             member_id: 1,
             date: NaiveDate::from_ymd_opt(2026, 3, 1),
         };
-        let Json(loan) = s.lend_book(Parameters(lend)).await.unwrap();
+        let Json(loan) = s
+            .lend_book(Parameters(lend), Extensions::default())
+            .await
+            .unwrap();
         assert_eq!(loan.book_title, "Emma");
         assert_eq!(loan.due_date, NaiveDate::from_ymd_opt(2026, 3, 15).unwrap());
 
@@ -1203,14 +1312,20 @@ mod tests {
             loan_id: loan.loan_id,
             date: NaiveDate::from_ymd_opt(2026, 3, 10),
         };
-        let Json(closed) = s.return_loan(Parameters(back)).await.unwrap();
+        let Json(closed) = s
+            .return_loan(Parameters(back), Extensions::default())
+            .await
+            .unwrap();
         assert_eq!(closed.status, LoanStatus::Returned);
 
         let again = ReturnLoan {
             loan_id: loan.loan_id,
             date: None,
         };
-        let Err(error) = s.return_loan(Parameters(again)).await else {
+        let Err(error) = s
+            .return_loan(Parameters(again), Extensions::default())
+            .await
+        else {
             panic!("returning twice must be refused");
         };
         assert_eq!(error, "loan is already returned");
@@ -1223,7 +1338,10 @@ mod tests {
             member_id: 1,
             date: None,
         };
-        let Err(error) = server().lend_book(Parameters(lend)).await else {
+        let Err(error) = server()
+            .lend_book(Parameters(lend), Extensions::default())
+            .await
+        else {
             panic!("Dune is already on loan");
         };
         assert_eq!(error, "book is already borrowed");
@@ -1233,23 +1351,26 @@ mod tests {
     async fn damage_repair_and_lose_follow_the_service_rules() {
         let s = server();
         let Json(book) = s
-            .repair_book(Parameters(BookRef { book_id: 3 }))
+            .repair_book(Parameters(BookRef { book_id: 3 }), Extensions::default())
             .await
             .unwrap();
         assert_eq!(book.status, Status::Available);
         let Json(book) = s
-            .mark_book_damaged(Parameters(BookRef { book_id: 3 }))
+            .mark_book_damaged(Parameters(BookRef { book_id: 3 }), Extensions::default())
             .await
             .unwrap();
         assert_eq!(book.status, Status::Damaged);
         let Json(book) = s
-            .mark_book_lost(Parameters(BookRef { book_id: 3 }))
+            .mark_book_lost(Parameters(BookRef { book_id: 3 }), Extensions::default())
             .await
             .unwrap();
         assert_eq!(book.status, Status::Lost);
 
         // Dune is on loan: it must come back before its condition changes.
-        let Err(error) = s.mark_book_lost(Parameters(BookRef { book_id: 1 })).await else {
+        let Err(error) = s
+            .mark_book_lost(Parameters(BookRef { book_id: 1 }), Extensions::default())
+            .await
+        else {
             panic!("a borrowed book can't be marked lost");
         };
         assert_eq!(error, "book 1 is still on loan");
@@ -1259,11 +1380,14 @@ mod tests {
     async fn remove_book_refuses_a_book_on_loan() {
         let s = server();
         let Json(removed) = s
-            .remove_book(Parameters(BookRef { book_id: 2 }))
+            .remove_book(Parameters(BookRef { book_id: 2 }), Extensions::default())
             .await
             .unwrap();
         assert_eq!(removed.title, "Emma");
-        let Err(error) = s.remove_book(Parameters(BookRef { book_id: 1 })).await else {
+        let Err(error) = s
+            .remove_book(Parameters(BookRef { book_id: 1 }), Extensions::default())
+            .await
+        else {
             panic!("Dune is on loan");
         };
         assert_eq!(error, "book 1 is still on loan");

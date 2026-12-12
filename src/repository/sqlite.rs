@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, ffi, params};
 
-use super::records::{BookRecord, LoanRecord, MemberRecord, StatusRecord};
+use super::records::{BookRecord, EventRecord, LoanRecord, MemberRecord, StatusRecord};
 use super::{
-    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, TokenRepository,
-    UserRepository,
+    BookRepository, EventRepository, LoanRepository, MemberRepository, SessionRepository, Store,
+    TokenRepository, UserRepository,
 };
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
+use crate::domain::event::Event;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
@@ -84,6 +85,15 @@ const MIGRATIONS: &[&str] = &[
         read_only  INTEGER NOT NULL CHECK (read_only IN (0, 1)),
         created_at INTEGER NOT NULL,
         UNIQUE (user_name, name)
+    ) STRICT;",
+    // 5: the audit log. AUTOINCREMENT never reuses an id, so ids always
+    // grow in the order events happened, even after rows are deleted.
+    "CREATE TABLE events (
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        at      INTEGER NOT NULL,
+        actor   TEXT    NOT NULL,
+        action  TEXT    NOT NULL,
+        subject TEXT    NOT NULL
     ) STRICT;",
 ];
 
@@ -676,6 +686,40 @@ impl TokenRepository for SqliteStore {
         )
         .map_err(storage)?;
         Ok(())
+    }
+}
+
+impl EventRepository for SqliteStore {
+    fn add_event(&mut self, event: Event) -> Result<(), LibrisError> {
+        let r = EventRecord::from(&event);
+        self.write(
+            "INSERT INTO events (at, actor, action, subject) VALUES (?1, ?2, ?3, ?4)",
+            params![r.at, r.actor, r.action, r.subject],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    fn list_events(&self, limit: usize) -> Result<Vec<Event>, LibrisError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self
+            .conn
+            .prepare_cached(
+                "SELECT at, actor, action, subject FROM events ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map([limit], |row| {
+                Ok(EventRecord {
+                    at: row.get(0)?,
+                    actor: row.get(1)?,
+                    action: row.get(2)?,
+                    subject: row.get(3)?,
+                })
+            })
+            .map_err(storage)?;
+        rows.map(|row| Event::try_from(row.map_err(storage)?))
+            .collect()
     }
 }
 

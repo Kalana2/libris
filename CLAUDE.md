@@ -146,7 +146,7 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Store (traits)  →  D
 | Repository | `repository/` |
 | Builder | `Book::builder()` (planned) |
 | Dependency injection via generics | `LibraryService` |
-| Unit of Work | `Store::transaction`: use cases that write more than once (`lend_book`, `return_book`) |
+| Unit of Work | `Store::transaction`: every write use case, which also records its audit event in the same transaction |
 | Result-based error handling | Everywhere; no panics in non-test code |
 
 ---
@@ -169,6 +169,7 @@ libris/
 │   │   ├── book.rs            # BookId, BookStatus, Book, BookBuilder
 │   │   ├── member.rs          # MemberId, Member
 │   │   ├── loan.rs            # LoanId, Loan
+│   │   ├── event.rs           # Actor, Origin (who + when), Action, Event: the audit log
 │   │   ├── user.rs            # Username, User (Debug hides the password hash)
 │   │   ├── session.rs         # Session: token hash, user, expiry
 │   │   ├── token.rs           # ApiToken: token hash, user, name, read-only
@@ -208,7 +209,7 @@ libris/
         ├── queryClient.ts     # the one QueryClient: a 401 anywhere marks the browser signed out
         ├── api/               # typed fetch client (ApiError) and types mirroring dto.rs
         ├── hooks/             # TanStack Query reads, mutations, theme, toasts, overlays
-        ├── lib/               # pure helpers (views, loan state, dates, safe sign-in redirects)
+        ├── lib/               # pure helpers (views, loan state, dates, safe sign-in redirects, activity)
         ├── components/        # AppShell, Sidebar, RequireSignIn, tables, drawer, dialogs, ⌘K palette
         ├── pages/             # Login, Dashboard, Books, Loans/Overdue, Members
         └── test/              # test setup, renderApp() and a fake API (mockApi)
@@ -425,7 +426,7 @@ feat(domain): add BookStatus with lend/return rules
 | 37 | Web UI login | auth state on the client, redirect on 401 | ✅ Done |
 | 38 | API tokens | bearer tokens, revocation, least privilege | ✅ Done |
 | 39 | MCP over HTTP | streamable HTTP transport behind token auth | ✅ Done |
-| 40 | Audit log (optional) | who did what, written in the same transaction | Planned |
+| 40 | Audit log | who did what, written in the same transaction; identity threaded through every layer | ✅ Done |
 
 Update the **Status** column as lessons are completed.
 

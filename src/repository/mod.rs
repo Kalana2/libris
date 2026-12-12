@@ -8,6 +8,7 @@ pub mod transfer;
 
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
+use crate::domain::event::Event;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
@@ -130,9 +131,19 @@ pub trait TokenRepository {
     fn remove_tokens_of(&mut self, user: &Username) -> Result<(), LibrisError>;
 }
 
+/// The audit log. Part of `Store`, so an event is written in the same
+/// transaction as the change it records: both are kept, or neither.
+pub trait EventRepository {
+    /// Appends one event.
+    fn add_event(&mut self, event: Event) -> Result<(), LibrisError>;
+
+    /// The newest `limit` events, newest first.
+    fn list_events(&self, limit: usize) -> Result<Vec<Event>, LibrisError>;
+}
+
 /// All the storage the service needs, plus transactions (the Unit of Work
 /// pattern): several writes that succeed or fail together.
-pub trait Store: BookRepository + MemberRepository + LoanRepository {
+pub trait Store: BookRepository + MemberRepository + LoanRepository + EventRepository {
     /// Runs `work` as one unit. If it returns `Ok`, every write it made is
     /// kept. If it returns `Err`, every write it made is undone and the
     /// error is returned.

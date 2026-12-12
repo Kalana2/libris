@@ -82,3 +82,11 @@ export interface Credentials {
   username: string
   password: string
 }
+
+/** `EventDto`: one line of the audit log. `at` is UTC, such as "2026-12-12T09:30:00Z". */
+export interface LibraryEvent {
+  at: string
+  actor: string
+  action: string
+  subject: string
+}

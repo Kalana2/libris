@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use libris::LibrisError;
+use libris::domain::event::Actor;
 use libris::domain::user::Username;
 use libris::repository::{SessionRepository, TokenRepository, UserRepository};
 use libris::service::accounts::{AccountService, SESSION_LIFETIME_SECS};
@@ -77,6 +78,8 @@ fn session_cookie(token: &str, max_age: i64) -> Result<HeaderValue, ApiError> {
 struct Access {
     user: Username,
     read_only: bool,
+    /// How the audit log will name them.
+    actor: Actor,
 }
 
 /// The bearer token from `Authorization: Bearer lbr_...`. `Some(None)` for
@@ -108,11 +111,16 @@ where
         return Ok(Access {
             user: found.user().clone(),
             read_only: found.read_only(),
+            actor: Actor::Token {
+                user: found.user().clone(),
+                token: found.name().to_string(),
+            },
         });
     }
     let token = session_token(headers).ok_or(LibrisError::Unauthenticated)?;
     let user = lock(auth).session_user(&token, now())?;
     Ok(Access {
+        actor: Actor::Librarian(user.clone()),
         user,
         read_only: false,
     })
@@ -190,7 +198,7 @@ where
 /// reaches the handler otherwise, so no handler can forget to check.
 pub async fn require_auth<A>(
     State(auth): State<AuthState<A>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError>
 where
@@ -201,6 +209,8 @@ where
     if access.read_only && !request.method().is_safe() {
         return Err(LibrisError::ReadOnlyToken.into());
     }
+    // Handlers that change something read this, for the audit log.
+    request.extensions_mut().insert(access.actor);
     Ok(next.run(request).await)
 }
 
@@ -221,6 +231,8 @@ where
     if access.read_only {
         request.extensions_mut().insert(crate::mcp::ReadOnlyAccess);
     }
+    // The MCP tools read this from the request, for the audit log.
+    request.extensions_mut().insert(access.actor);
     Ok(next.run(request).await)
 }
 

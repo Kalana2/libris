@@ -117,6 +117,7 @@ where
         .route("/loans/overdue", get(handlers::overdue_loans::<S>))
         .route("/loans/{id}", get(handlers::get_loan::<S>))
         .route("/loans/{id}/return", post(handlers::return_book::<S>))
+        .route("/events", get(handlers::list_events::<S>))
         .route_layer(middleware::from_fn_with_state(
             auth_state.clone(),
             auth::require_auth::<A>,
@@ -167,6 +168,7 @@ mod tests {
     use chrono::NaiveDate;
     use http_body_util::BodyExt;
     use libris::domain::book::{Book, BookId};
+    use libris::domain::event::{Actor, Origin};
     use libris::domain::member::{Member, MemberId};
     use libris::repository::in_memory::InMemoryStore;
     use libris::service::accounts::AccountService;
@@ -189,6 +191,11 @@ mod tests {
     }
 
     const PASSWORD: &str = "correct horse battery staple";
+
+    /// Who sets up the test library.
+    fn by() -> Origin {
+        Origin::new(Actor::CommandLine, 1_800_000_000)
+    }
 
     /// A router plus the cookie of a librarian who is already signed in.
     /// The request helpers below send that cookie; `send_as` sends any.
@@ -223,11 +230,14 @@ mod tests {
     /// Two books and one member; Dune is lent on 2026-01-01 (due 01-15).
     fn app() -> TestApp {
         let mut s = LibraryService::new(InMemoryStore::new());
-        s.add_book(book(1, "Dune", "Frank Herbert")).unwrap();
-        s.add_book(book(2, "Emma", "Jane Austen")).unwrap();
-        s.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
-            .unwrap();
-        s.lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+        s.add_book(&by(), book(1, "Dune", "Frank Herbert")).unwrap();
+        s.add_book(&by(), book(2, "Emma", "Jane Austen")).unwrap();
+        s.add_member(
+            &by(),
+            Member::new(MemberId(1), "Alice", "alice@example.com").unwrap(),
+        )
+        .unwrap();
+        s.lend_book(&by(), BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
         test_app(s, None)
     }
@@ -948,7 +958,7 @@ mod tests {
 
         let (status, reply) = mcp(&app, credential, "localhost", "tools/list", json!({})).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(tool_names(&reply).len(), 13);
+        assert_eq!(tool_names(&reply).len(), 14);
 
         let call = json!({"name": "mark_book_damaged", "arguments": {"book_id": 2}});
         let (_, reply) = mcp(&app, credential, "localhost", "tools/call", call).await;
@@ -976,6 +986,7 @@ mod tests {
                 "library_summary",
                 "list_loans",
                 "list_members",
+                "recent_activity",
                 "search_books"
             ]
         );
@@ -993,6 +1004,67 @@ mod tests {
                 .contains("read-only")
         );
         assert_eq!(get(&app, "/api/books/2").await.1["status"], "available");
+    }
+
+    // ---------------- The audit log
+
+    #[tokio::test]
+    async fn the_audit_log_names_whoever_made_each_change() {
+        let app = app();
+        // A librarian through the web UI (session cookie)...
+        post(&app, "/api/books/2/damaged", json!({})).await;
+        // ...a program with one of their API tokens...
+        let bearer = format!("Bearer {}", app.token);
+        send_with(
+            &app,
+            &bearer,
+            None,
+            "POST",
+            "/api/books/2/repair",
+            Some(json!({})),
+        )
+        .await;
+        // ...and an agent through MCP over HTTP with the same token.
+        let call = json!({"name": "mark_book_lost", "arguments": {"book_id": 2}});
+        mcp(
+            &app,
+            Some(("authorization", &bearer)),
+            "localhost",
+            "tools/call",
+            call,
+        )
+        .await;
+
+        let (status, events) = get(&app, "/api/events?limit=3").await;
+        assert_eq!(status, StatusCode::OK);
+        let rows: Vec<(String, String)> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["actor"].as_str().unwrap().into(),
+                    e["action"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        let script = "librarian (token \"script\")".to_string();
+        assert_eq!(
+            rows,
+            [
+                (script.clone(), "book.lost".to_string()),
+                (script, "book.repaired".to_string()),
+                ("librarian".to_string(), "book.damaged".to_string()),
+            ]
+        );
+        assert!(events[0]["at"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[tokio::test]
+    async fn the_audit_log_needs_a_sign_in_like_the_library() {
+        let app = app();
+        let (status, _, _) = send_as(&app, None, "GET", "/api/events", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

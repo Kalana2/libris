@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use super::{
-    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, TokenRepository,
-    UserRepository,
+    BookRepository, EventRepository, LoanRepository, MemberRepository, SessionRepository, Store,
+    TokenRepository, UserRepository,
 };
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
+use crate::domain::event::Event;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 use crate::domain::session::Session;
@@ -25,6 +26,8 @@ pub struct InMemoryStore {
     users: HashMap<Username, User>,
     sessions: HashMap<String, Session>,
     tokens: HashMap<String, ApiToken>,
+    /// Oldest first, in the order they happened.
+    events: Vec<Event>,
 }
 
 impl InMemoryStore {
@@ -254,6 +257,17 @@ impl TokenRepository for InMemoryStore {
     fn remove_tokens_of(&mut self, user: &Username) -> Result<(), LibrisError> {
         self.tokens.retain(|_, token| token.user() != user);
         Ok(())
+    }
+}
+
+impl EventRepository for InMemoryStore {
+    fn add_event(&mut self, event: Event) -> Result<(), LibrisError> {
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn list_events(&self, limit: usize) -> Result<Vec<Event>, LibrisError> {
+        Ok(self.events.iter().rev().take(limit).cloned().collect())
     }
 }
 
