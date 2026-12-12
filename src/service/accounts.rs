@@ -3,16 +3,21 @@
 //! Passwords are never stored. What is stored is an Argon2id hash: a
 //! one-way fingerprint that can check a password but cannot be turned back
 //! into it.
+//!
+//! Signing in creates a session: a random token for the browser's cookie,
+//! of which storage keeps only a SHA-256 hash.
 
 use std::sync::LazyLock;
 
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use sha2::{Digest, Sha256};
 
 use crate::domain::error::LibrisError;
+use crate::domain::session::Session;
 use crate::domain::user::{User, Username};
-use crate::repository::UserRepository;
+use crate::repository::{SessionRepository, UserRepository};
 
 /// Shortest password accepted, in characters. Length is what makes a
 /// password hard to guess, so it is the only rule: no "one digit, one
@@ -23,12 +28,20 @@ pub const MIN_PASSWORD_LEN: usize = 12;
 /// limit a megabyte-long "password" would be a cheap way to load the server.
 pub const MAX_PASSWORD_LEN: usize = 256;
 
-/// Account use cases, over any `UserRepository`.
-pub struct AccountService<U: UserRepository> {
+/// How long a sign-in lasts: a working day. After that the browser must
+/// sign in again, so a forgotten session on a shared computer does not stay
+/// open for ever.
+pub const SESSION_LIFETIME_SECS: i64 = 12 * 60 * 60;
+
+/// Random bytes in a session token: 256 bits, far beyond guessing.
+const TOKEN_BYTES: usize = 32;
+
+/// Account use cases, over any store that holds users and sessions.
+pub struct AccountService<U: UserRepository + SessionRepository> {
     users: U,
 }
 
-impl<U: UserRepository> AccountService<U> {
+impl<U: UserRepository + SessionRepository> AccountService<U> {
     pub fn new(users: U) -> Self {
         Self { users }
     }
@@ -54,16 +67,29 @@ impl<U: UserRepository> AccountService<U> {
         self.users.list_users()
     }
 
+    /// Deletes an account and signs it out everywhere. The sessions go
+    /// first: if deleting the user then fails, the worst case is a user who
+    /// must sign in again, never a session that outlives its account.
     pub fn remove_user(&mut self, name: &str) -> Result<User, LibrisError> {
-        self.users.remove_user(&Username::new(name)?)
+        let name = Username::new(name)?;
+        self.users.get_user(&name)?;
+        self.users.remove_sessions_of(&name)?;
+        self.users.remove_user(&name)
     }
 
     /// Checks a name and password, as at sign-in. Any failure, whether an
     /// unknown name or a wrong password, is the same `InvalidCredentials`.
     pub fn authenticate(&self, name: &str, password: &str) -> Result<User, LibrisError> {
-        let found = Username::new(name)
-            .ok()
-            .and_then(|name| self.users.get_user(&name).ok());
+        let found = match Username::new(name) {
+            Ok(name) => match self.users.get_user(&name) {
+                Ok(user) => Some(user),
+                Err(LibrisError::UserNotFound(_)) => None,
+                // A storage failure is reported as one, never as a wrong
+                // password (an error must not become a wrong answer).
+                Err(e) => return Err(e),
+            },
+            Err(_) => None,
+        };
         match found {
             Some(user) if verify(password, user.password_hash()) => Ok(user),
             Some(_) => Err(LibrisError::InvalidCredentials),
@@ -78,6 +104,69 @@ impl<U: UserRepository> AccountService<U> {
             }
         }
     }
+}
+
+impl<U: UserRepository + SessionRepository> AccountService<U> {
+    /// Signs in: checks the password, then starts a session. Returns the
+    /// session token for the browser's cookie. This is the only moment the
+    /// token exists outside the browser; storage keeps only its hash.
+    pub fn login(
+        &mut self,
+        name: &str,
+        password: &str,
+        now: i64,
+    ) -> Result<(String, User), LibrisError> {
+        let user = self.authenticate(name, password)?;
+        // A convenient moment to forget sessions nobody can use any more.
+        self.users.remove_expired_sessions(now)?;
+        let token = new_token()?;
+        let expires_at = now.saturating_add(SESSION_LIFETIME_SECS);
+        self.users.add_session(Session::new(
+            token_hash(&token),
+            user.name().clone(),
+            expires_at,
+        ))?;
+        Ok((token, user))
+    }
+
+    /// Who a session token belongs to, if it is valid at `now`. An unknown
+    /// or expired token is `Unauthenticated`; an expired one is deleted.
+    pub fn session_user(&mut self, token: &str, now: i64) -> Result<Username, LibrisError> {
+        let hash = token_hash(token);
+        match self.users.get_session(&hash)? {
+            Some(session) if !session.is_expired(now) => Ok(session.user().clone()),
+            Some(_) => {
+                self.users.remove_session(&hash)?;
+                Err(LibrisError::Unauthenticated)
+            }
+            None => Err(LibrisError::Unauthenticated),
+        }
+    }
+
+    /// Signs out: the session is deleted on the server, so the token stops
+    /// working even if a copy of the cookie survives somewhere.
+    pub fn logout(&mut self, token: &str) -> Result<(), LibrisError> {
+        self.users.remove_session(&token_hash(token))
+    }
+}
+
+/// 32 bytes from the operating system's secure random source, as hex.
+fn new_token() -> Result<String, LibrisError> {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| LibrisError::Storage(format!("no secure randomness available: {e}")))?;
+    Ok(to_hex(&bytes))
+}
+
+/// SHA-256 of the token, as hex. A fast hash is enough here, unlike for
+/// passwords: a token is 256 random bits, so there is nothing to guess, and
+/// a slow hash would make every request slow.
+fn token_hash(token: &str) -> String {
+    to_hex(&Sha256::digest(token.as_bytes()))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Hashes a password with Argon2id and a fresh random salt, giving a PHC
@@ -188,6 +277,97 @@ mod tests {
         assert_eq!(
             s.authenticate("alice", GOOD),
             Err(LibrisError::InvalidCredentials)
+        );
+    }
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn signing_in_gives_a_token_that_identifies_the_user() {
+        let mut s = service();
+        let (token, user) = s.login("alice", GOOD, NOW).unwrap();
+        assert_eq!(user.name().as_str(), "alice");
+        assert_eq!(token.len(), TOKEN_BYTES * 2);
+        assert_eq!(s.session_user(&token, NOW + 1).unwrap().as_str(), "alice");
+    }
+
+    #[test]
+    fn only_the_hash_of_the_token_is_stored() {
+        let mut s = service();
+        let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+        assert!(s.users.get_session(&token).unwrap().is_none());
+        let stored = s.users.get_session(&token_hash(&token)).unwrap().unwrap();
+        assert_ne!(stored.token_hash(), token);
+    }
+
+    #[test]
+    fn every_sign_in_gets_a_new_token() {
+        let mut s = service();
+        let (first, _) = s.login("alice", GOOD, NOW).unwrap();
+        let (second, _) = s.login("alice", GOOD, NOW).unwrap();
+        assert_ne!(first, second);
+        // Both stay valid: two browsers can be signed in at once.
+        assert!(s.session_user(&first, NOW).is_ok());
+        assert!(s.session_user(&second, NOW).is_ok());
+    }
+
+    #[test]
+    fn a_wrong_password_starts_no_session() {
+        let mut s = service();
+        assert_eq!(
+            s.login("alice", "wrong password!!", NOW).map(|_| ()),
+            Err(LibrisError::InvalidCredentials)
+        );
+        assert!(s.users.sessions_is_empty());
+    }
+
+    #[test]
+    fn a_session_expires_and_is_then_forgotten() {
+        let mut s = service();
+        let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+        let end = NOW + SESSION_LIFETIME_SECS;
+        assert!(s.session_user(&token, end - 1).is_ok());
+        assert_eq!(
+            s.session_user(&token, end),
+            Err(LibrisError::Unauthenticated)
+        );
+        assert!(s.users.sessions_is_empty());
+    }
+
+    #[test]
+    fn signing_out_ends_the_session_and_can_be_repeated() {
+        let mut s = service();
+        let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+        s.logout(&token).unwrap();
+        assert_eq!(
+            s.session_user(&token, NOW),
+            Err(LibrisError::Unauthenticated)
+        );
+        assert_eq!(s.logout(&token), Ok(()));
+    }
+
+    #[test]
+    fn unknown_tokens_are_unauthenticated() {
+        let mut s = service();
+        assert_eq!(s.session_user("", NOW), Err(LibrisError::Unauthenticated));
+        assert_eq!(
+            s.session_user(&"0".repeat(64), NOW),
+            Err(LibrisError::Unauthenticated)
+        );
+    }
+
+    #[test]
+    fn removing_a_user_signs_them_out_everywhere() {
+        let mut s = service();
+        let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+        s.remove_user("alice").unwrap();
+        assert_eq!(
+            s.session_user(&token, NOW),
+            Err(LibrisError::Unauthenticated)
+        );
+        assert_eq!(
+            s.remove_user("alice"),
+            Err(LibrisError::UserNotFound(Username::new("alice").unwrap()))
         );
     }
 

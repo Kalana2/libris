@@ -10,6 +10,7 @@ use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::session::Session;
 use crate::domain::user::{User, Username};
 
 /// Storage for books. The service depends on this trait, not on a
@@ -89,6 +90,24 @@ pub trait UserRepository {
 
     /// All users, ordered by name.
     fn list_users(&self) -> Result<Vec<User>, LibrisError>;
+}
+
+/// Storage for sign-in sessions, looked up by the hash of their token.
+pub trait SessionRepository {
+    fn add_session(&mut self, session: Session) -> Result<(), LibrisError>;
+
+    /// `None` if no session has this token hash.
+    fn get_session(&self, token_hash: &str) -> Result<Option<Session>, LibrisError>;
+
+    /// Ends one session. Ending a session that does not exist is not an
+    /// error: signing out twice is fine.
+    fn remove_session(&mut self, token_hash: &str) -> Result<(), LibrisError>;
+
+    /// Ends every session of one user (when the account is removed).
+    fn remove_sessions_of(&mut self, user: &Username) -> Result<(), LibrisError>;
+
+    /// Deletes sessions that expired at or before `now`.
+    fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError>;
 }
 
 /// All the storage the service needs, plus transactions (the Unit of Work

@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 
-use super::{BookRepository, LoanRepository, MemberRepository, Store, UserRepository};
+use super::{
+    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, UserRepository,
+};
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::session::Session;
 use crate::domain::user::{User, Username};
 
 /// Keeps books, members and loans in `HashMap`s in memory. Data is lost
@@ -18,6 +21,7 @@ pub struct InMemoryStore {
     members: HashMap<MemberId, Member>,
     loans: HashMap<LoanId, Loan>,
     users: HashMap<Username, User>,
+    sessions: HashMap<String, Session>,
 }
 
 impl InMemoryStore {
@@ -168,6 +172,41 @@ impl UserRepository for InMemoryStore {
         let mut users: Vec<User> = self.users.values().cloned().collect();
         users.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(users)
+    }
+}
+
+#[cfg(test)]
+impl InMemoryStore {
+    /// For tests that check no session was left behind.
+    pub(crate) fn sessions_is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+}
+
+impl SessionRepository for InMemoryStore {
+    fn add_session(&mut self, session: Session) -> Result<(), LibrisError> {
+        self.sessions
+            .insert(session.token_hash().to_string(), session);
+        Ok(())
+    }
+
+    fn get_session(&self, token_hash: &str) -> Result<Option<Session>, LibrisError> {
+        Ok(self.sessions.get(token_hash).cloned())
+    }
+
+    fn remove_session(&mut self, token_hash: &str) -> Result<(), LibrisError> {
+        self.sessions.remove(token_hash);
+        Ok(())
+    }
+
+    fn remove_sessions_of(&mut self, user: &Username) -> Result<(), LibrisError> {
+        self.sessions.retain(|_, session| session.user() != user);
+        Ok(())
+    }
+
+    fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError> {
+        self.sessions.retain(|_, session| !session.is_expired(now));
+        Ok(())
     }
 }
 

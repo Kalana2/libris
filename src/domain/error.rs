@@ -74,6 +74,9 @@ pub enum LibrisError {
     /// was wrong, so nobody can use it to find out which usernames exist.
     #[error("wrong username or password")]
     InvalidCredentials,
+    /// No valid session: not signed in, signed out, or the session expired.
+    #[error("sign in first")]
+    Unauthenticated,
 
     // Storage
     #[error("storage error: {0}")]

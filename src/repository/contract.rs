@@ -10,11 +10,12 @@
 
 use chrono::NaiveDate;
 
-use super::{Store, UserRepository};
+use super::{SessionRepository, Store, UserRepository};
 use crate::domain::book::{Book, BookId, BookStatus};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::session::Session;
 use crate::domain::user::{User, Username};
 
 fn book(id: u32) -> Book {
@@ -378,6 +379,43 @@ fn a_removed_user_is_gone<U: UserRepository>(mut users: U) {
     assert!(users.list_users().unwrap().is_empty());
 }
 
+fn session(hash_digit: char, user_name: &str, expires_at: i64) -> Session {
+    Session::new(
+        hash_digit.to_string().repeat(64),
+        name(user_name),
+        expires_at,
+    )
+}
+
+fn sessions_are_found_by_their_token_hash<U: SessionRepository>(mut sessions: U) {
+    sessions.add_session(session('a', "alice", 100)).unwrap();
+    let hash = "a".repeat(64);
+    assert_eq!(
+        sessions.get_session(&hash).unwrap(),
+        Some(session('a', "alice", 100))
+    );
+    assert_eq!(sessions.get_session(&"b".repeat(64)).unwrap(), None);
+    sessions.remove_session(&hash).unwrap();
+    assert_eq!(sessions.get_session(&hash).unwrap(), None);
+    // Removing it again is fine: signing out twice is not an error.
+    assert_eq!(sessions.remove_session(&hash), Ok(()));
+}
+
+fn sessions_can_be_removed_per_user_and_when_expired<U: SessionRepository>(mut sessions: U) {
+    sessions.add_session(session('a', "alice", 100)).unwrap();
+    sessions.add_session(session('b', "alice", 300)).unwrap();
+    sessions.add_session(session('c', "carol", 300)).unwrap();
+    sessions.add_session(session('d', "carol", 200)).unwrap();
+
+    sessions.remove_expired_sessions(200).unwrap(); // a (100) and d (200) are expired
+    assert_eq!(sessions.get_session(&"a".repeat(64)).unwrap(), None);
+    assert_eq!(sessions.get_session(&"d".repeat(64)).unwrap(), None);
+
+    sessions.remove_sessions_of(&name("alice")).unwrap();
+    assert_eq!(sessions.get_session(&"b".repeat(64)).unwrap(), None);
+    assert!(sessions.get_session(&"c".repeat(64)).unwrap().is_some());
+}
+
 macro_rules! user_contract_tests {
     ($store:ident, $open:expr) => {
         mod $store {
@@ -396,6 +434,14 @@ macro_rules! user_contract_tests {
             #[test]
             fn a_removed_user_is_gone() {
                 super::a_removed_user_is_gone($open);
+            }
+            #[test]
+            fn sessions_are_found_by_their_token_hash() {
+                super::sessions_are_found_by_their_token_hash($open);
+            }
+            #[test]
+            fn sessions_can_be_removed_per_user_and_when_expired() {
+                super::sessions_can_be_removed_per_user_and_when_expired($open);
             }
         }
     };

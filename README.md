@@ -121,12 +121,33 @@ cargo run -- serve --port 8080
 ```
 
 The server uses the same data directory as the CLI (`--data-dir`), and both
-can run at the same time. It listens on `127.0.0.1` only and has no
-authentication, so it is meant for your own machine.
+can run at the same time. It listens on `127.0.0.1` only.
+
+### Signing in
+
+Every library endpoint needs a signed-in librarian. Create an account with
+`libris user add <name>`, then sign in:
+
+```bash
+curl -c cookies.txt -H 'content-type: application/json' \
+  -d '{"username": "alice", "password": "your password"}' localhost:3000/api/login
+curl -b cookies.txt localhost:3000/api/books     # the cookie signs the request in
+curl -b cookies.txt -X POST localhost:3000/api/logout
+```
+
+`POST /api/login` answers with a session cookie (`HttpOnly`, `Secure`,
+`SameSite=Strict`) that lasts 12 hours. The server keeps only a SHA-256 hash
+of it, and signing out deletes the session, so a copied cookie stops working.
+Without a valid session, library endpoints answer `401`
+`{"error": "unauthenticated"}`. A wrong name or password is `401`
+`invalid_credentials`, without saying which part was wrong.
 
 | Method and path | Body | Success |
 |---|---|---|
-| `GET /api/health` | | `200` |
+| `GET /api/health` (no sign-in needed) | | `200` |
+| `POST /api/login` (no sign-in needed) | `{"username", "password"}` | `200` + session cookie |
+| `POST /api/logout` | | `204` |
+| `GET /api/me` | | `200` `{"username"}`, or `401` |
 | `GET /api/books` (`?q=text` to search) | | `200` list |
 | `GET /api/books/{id}` | | `200` |
 | `POST /api/books` | `{"id", "title", "author", "year", "pages"}` | `201` |
@@ -143,16 +164,16 @@ authentication, so it is meant for your own machine.
 Dates are `YYYY-MM-DD` and default to today. Unknown fields in a body are
 rejected.
 
-Example session:
+Example session (after signing in as above):
 
 ```bash
-curl -X POST localhost:3000/api/books -H 'content-type: application/json' \
+curl -b cookies.txt -X POST localhost:3000/api/books -H 'content-type: application/json' \
   -d '{"id": 1, "title": "Dune", "author": "Frank Herbert", "year": 1965, "pages": 412}'
-curl -X POST localhost:3000/api/members -H 'content-type: application/json' \
+curl -b cookies.txt -X POST localhost:3000/api/members -H 'content-type: application/json' \
   -d '{"id": 1, "name": "Alice", "email": "alice@example.com"}'
-curl -X POST localhost:3000/api/loans -H 'content-type: application/json' \
+curl -b cookies.txt -X POST localhost:3000/api/loans -H 'content-type: application/json' \
   -d '{"book_id": 1, "member_id": 1}'
-curl localhost:3000/api/loans/overdue
+curl -b cookies.txt localhost:3000/api/loans/overdue
 ```
 
 ### Errors

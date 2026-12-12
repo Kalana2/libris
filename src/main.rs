@@ -133,7 +133,10 @@ fn password_from_stdin() -> Result<String, Box<dyn Error>> {
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let Cli { data_dir, command } = cli;
     match command {
-        TopCommand::Serve { port, web_dir } => web::serve(open_library(&data_dir)?, &web_dir, port),
+        TopCommand::Serve { port, web_dir } => {
+            let accounts = AccountService::new(SqliteStore::open(database_path(&data_dir))?);
+            web::serve(open_library(&data_dir)?, accounts, &web_dir, port)
+        }
         TopCommand::Mcp => mcp::serve(open_library(&data_dir)?, &database_path(&data_dir)),
         TopCommand::Import { from } => {
             println!("{}", import(&data_dir, &from)?);

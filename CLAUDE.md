@@ -56,6 +56,7 @@ This is a **learning** repo. Follow these rules:
 | `rmcp` + `schemars` | MCP server (official Rust SDK) and JSON schemas for tool inputs and outputs |
 | `rusqlite` (`bundled`, `chrono`) | SQLite storage, with SQLite compiled in (no system library needed) |
 | `argon2`, `rpassword` | Password hashing (Argon2id), and reading a password from the terminal without echo |
+| `sha2`, `getrandom` | Session tokens: 32 random bytes from the OS, stored only as a SHA-256 hash |
 | oxlint, Prettier, Vitest + Testing Library | Lint, format, tests for `web/` |
 
 ### Commands
@@ -169,6 +170,7 @@ libris/
 │   │   ├── member.rs          # MemberId, Member
 │   │   ├── loan.rs            # LoanId, Loan
 │   │   ├── user.rs            # Username, User (Debug hides the password hash)
+│   │   ├── session.rs         # Session: token hash, user, expiry
 │   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
 │   ├── repository/
 │   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository, Store
@@ -181,7 +183,7 @@ libris/
 │   ├── service/
 │   │   ├── mod.rs
 │   │   ├── library.rs         # LibraryService
-│   │   └── accounts.rs        # AccountService: create accounts, hash and check passwords
+│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions (login/logout)
 │   ├── cli/
 │   │   ├── mod.rs             # clap definitions (Cli, TopCommand, Command)
 │   │   └── commands.rs        # execute(): runs a command and returns the text
@@ -190,6 +192,7 @@ libris/
 │   │   └── views.rs           # tool results shaped for a model (JsonSchema)
 │   └── web/                   # HTTP API (axum), in the binary only
 │       ├── mod.rs             # serve(), router() (/api + the built UI), AppState, CORS
+│       ├── auth.rs            # login/logout/me, session cookie, require_session middleware
 │       ├── handlers.rs        # one async fn per endpoint
 │       ├── dto.rs             # JSON response shapes
 │       ├── error.rs           # ApiError: LibrisError -> status + JSON body
@@ -233,7 +236,7 @@ libris/
 │   ├── service/
 │   │   ├── mod.rs
 │   │   ├── library.rs         # LibraryService
-│   │   └── accounts.rs        # AccountService: create accounts, hash and check passwords
+│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions (login/logout)
 │   └── cli/
 │       ├── mod.rs
 │       └── commands.rs
@@ -355,7 +358,7 @@ Clippy runs with `-D warnings`. In a binary crate, an unused `pub fn` or an enum
 | `docs` | documentation |
 | `chore` | tooling, config |
 
-Scopes: `domain`, `repo`, `service`, `cli`, `error`, `tooling`, `web` (the front end in `web/`).
+Scopes: `domain`, `repo`, `service`, `cli`, `error`, `tooling`, `web` (the front end in `web/`), `auth` (accounts and sign-in).
 
 Examples:
 
@@ -416,7 +419,7 @@ feat(domain): add BookStatus with lend/return rules
 | 33 | `SqliteStore` | `rusqlite`, schema and migrations, contract tests | ✅ Done |
 | 34 | Switch to SQLite | import/export, WAL + `busy_timeout`, multi-process tests, release v1.4.0 | ✅ Done |
 | 35 | Librarian accounts | migration 2, Argon2id hashing, salts, timing, `user` CLI | ✅ Done |
-| 36 | Sessions + login API | cookies, `SameSite`, hashed session tokens, axum middleware | Planned |
+| 36 | Sessions + login API | cookies, `SameSite`, hashed session tokens, axum middleware | ✅ Done |
 | 37 | Web UI login | auth state on the client, redirect on 401 | Planned |
 | 38 | API tokens | bearer tokens, revocation, least privilege | Planned |
 | 39 | MCP over HTTP | streamable HTTP transport behind token auth | Planned |

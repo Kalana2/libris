@@ -12,11 +12,14 @@ use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, ffi, params};
 
 use super::records::{BookRecord, LoanRecord, MemberRecord, StatusRecord};
-use super::{BookRepository, LoanRepository, MemberRepository, Store, UserRepository};
+use super::{
+    BookRepository, LoanRepository, MemberRepository, SessionRepository, Store, UserRepository,
+};
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::session::Session;
 use crate::domain::user::{User, Username};
 
 /// The schema, one step per entry. Entry `n` moves the database from
@@ -61,6 +64,15 @@ const MIGRATIONS: &[&str] = &[
         name          TEXT NOT NULL PRIMARY KEY,
         password_hash TEXT NOT NULL CHECK (password_hash LIKE '$argon2%')
     ) STRICT;",
+    // 3: sign-in sessions. The token itself lives only in the browser's
+    // cookie; this table keeps its SHA-256 hash (64 hex characters).
+    "CREATE TABLE sessions (
+        token_hash TEXT    NOT NULL PRIMARY KEY CHECK (length(token_hash) = 64),
+        user_name  TEXT    NOT NULL,
+        expires_at INTEGER NOT NULL
+    ) STRICT;
+
+    CREATE INDEX sessions_by_user ON sessions (user_name);",
 ];
 
 /// How long to wait for another process's write to finish. Libris writes
@@ -503,6 +515,68 @@ impl UserRepository for SqliteStore {
             .map_err(storage)?;
         let rows = statement.query_map([], user).map_err(storage)?;
         rows.map(|row| user_from(row.map_err(storage)?)).collect()
+    }
+}
+
+impl SessionRepository for SqliteStore {
+    fn add_session(&mut self, session: Session) -> Result<(), LibrisError> {
+        self.write(
+            "INSERT INTO sessions (token_hash, user_name, expires_at) VALUES (?1, ?2, ?3)",
+            params![
+                session.token_hash(),
+                session.user().as_str(),
+                session.expires_at()
+            ],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    fn get_session(&self, token_hash: &str) -> Result<Option<Session>, LibrisError> {
+        let mut statement = self
+            .conn
+            .prepare_cached(
+                "SELECT token_hash, user_name, expires_at FROM sessions WHERE token_hash = ?1",
+            )
+            .map_err(storage)?;
+        let row = statement
+            .query_row([token_hash], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()
+            .map_err(storage)?;
+        row.map(|(hash, user, expires_at)| {
+            Ok(Session::new(hash, Username::new(&user)?, expires_at))
+        })
+        .transpose()
+    }
+
+    fn remove_session(&mut self, token_hash: &str) -> Result<(), LibrisError> {
+        self.write(
+            "DELETE FROM sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    fn remove_sessions_of(&mut self, user: &Username) -> Result<(), LibrisError> {
+        self.write(
+            "DELETE FROM sessions WHERE user_name = ?1",
+            params![user.as_str()],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError> {
+        self.write("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
+            .map_err(storage)?;
+        Ok(())
     }
 }
 

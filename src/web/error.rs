@@ -138,7 +138,7 @@ fn status(error: &LibrisError) -> StatusCode {
         | E::PasswordTooShort
         | E::PasswordTooLong => StatusCode::UNPROCESSABLE_ENTITY,
 
-        E::InvalidCredentials => StatusCode::UNAUTHORIZED,
+        E::InvalidCredentials | E::Unauthenticated => StatusCode::UNAUTHORIZED,
 
         E::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -174,6 +174,7 @@ fn code(error: &LibrisError) -> &'static str {
         E::UserNotFound(_) => "user_not_found",
         E::DuplicateUser(_) => "duplicate_user",
         E::InvalidCredentials => "invalid_credentials",
+        E::Unauthenticated => "unauthenticated",
         E::Storage(_) => "storage_error",
         E::MissingField(_) => "missing_field",
         E::InvalidPages => "invalid_pages",
@@ -259,6 +260,7 @@ mod tests {
             LibrisError::UserNotFound(alice.clone()),
             LibrisError::DuplicateUser(alice),
             LibrisError::InvalidCredentials,
+            LibrisError::Unauthenticated,
             LibrisError::Storage(String::new()),
             LibrisError::MissingField("title"),
             LibrisError::InvalidPages,
