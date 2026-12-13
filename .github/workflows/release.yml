@@ -1,0 +1,34 @@
+# Release guard: a version tag must match the version in Cargo.toml.
+#
+# `libris --version`, `/api/health` and the MCP server info all print the
+# version from Cargo.toml: Cargo bakes it into the binary when it compiles.
+# A git tag is only a label on a commit, so nothing ties the two together
+# unless something checks. v1.4.0, v1.4.1 and v2.0.0 were tagged with
+# Cargo.toml still at 1.3.0; this job makes that mistake fail loudly.
+name: Release check
+
+on:
+  push:
+    tags: ['v*']
+
+# The job only reads the code.
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare the tag with Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f 2)
+          if [ "$tag" != "$crate" ]; then
+            echo "::error title=Version mismatch::Tag $GITHUB_REF_NAME, but Cargo.toml says $crate. Bump Cargo.toml in a PR, merge it, then tag."
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME matches Cargo.toml ($crate)."
