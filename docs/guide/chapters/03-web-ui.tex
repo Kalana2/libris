@@ -1,3 +1,4 @@
+\usetikzlibrary{shapes.geometric}
 \chapter{A web UI}
 
 Chapter 2 gave Libris an HTTP API. These seven lessons put a browser interface on top of it:
@@ -202,6 +203,32 @@ export function useBooks(q = '') {
 }
 \end{lstlisting}
 
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    minimum height=13mm,text width=21mm,inner sep=3pt},
+  hi/.style={box,draw=accent,fill=accentsoft},
+  srv/.style={box,fill=cmpsoft},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[box] (pages) {\textbf{Pages}\\Books, Loans,\\Dashboard};
+  \node[box,right=4mm of pages] (hooks) {\textbf{Hooks}\\\texttt{useBooks()}\\\texttt{useLend()}};
+  \node[hi,right=4mm of hooks] (cache) {\textbf{Query cache}\\one entry per key\\\texttt{['books', q]}};
+  \node[box,right=4mm of cache] (client) {\textbf{API client}\\\texttt{request()}\\throws \texttt{ApiError}};
+  \node[srv,right=4mm of client] (rust) {\textbf{libris serve}\\\texttt{/api/...}\\JSON};
+  \draw[ar] (pages) -- (hooks);
+  \draw[ar] (hooks) -- (cache);
+  \draw[ar] (cache) -- node[above,font=\tiny\sffamily]{miss} (client);
+  \draw[ar] (client) -- node[above,font=\tiny\sffamily]{fetch} (rust);
+  \draw[ar] ([yshift=-9mm]rust.south) -- ([yshift=-9mm]pages.south)
+    node[midway,below,font=\tiny\sffamily,color=muted]{data or ApiError flows back the same way; every component with the same key shares one answer};
+  \draw[line width=0.6pt,color=muted] (rust.south) -- ([yshift=-9mm]rust.south);
+  \draw[ar] ([yshift=-9mm]pages.south) -- (pages.south);
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: a page never fetches. It asks a hook; the cache answers, or the client fetches once and the answer is shared.\par}
+\end{minipage}\par\smallskip
+
 \subsubsection{Routing}
 The pages are one route table, shared by the browser and the tests. `AppShell` (sidebar plus
 header) wraps every page through nested `children`:
@@ -297,6 +324,30 @@ export function parseView(value: string | null): ViewId {
 }
 \end{lstlisting}
 
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  part/.style={draw=accent,fill=accentsoft,rounded corners=2pt,inner sep=3pt,font=\ttfamily\small},
+  plain/.style={inner sep=3pt,font=\ttfamily\small},
+  ui/.style={draw=rule,fill=white,rounded corners=2pt,align=center,inner sep=4pt,text width=27mm},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[plain] (path) {/books?};
+  \node[part,right=0pt of path] (view) {view=on-loan};
+  \node[plain,right=0pt of view] (a1) {\&};
+  \node[part,right=0pt of a1] (q) {q=dune};
+  \node[plain,right=0pt of q] (a2) {\&};
+  \node[part,right=0pt of a2] (book) {book=3};
+  \node[ui,below=10mm of q] (search) {the search box shows \textbf{dune}};
+  \node[ui,left=5mm of search] (tab) {the \textbf{On loan} tab is selected};
+  \node[ui,right=5mm of search] (drawer) {the drawer for \textbf{book 3} is open};
+  \draw[ar] (view) -- (tab);
+  \draw[ar] (q) -- (search);
+  \draw[ar] (book) -- (drawer);
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: the URL is the page's state. Copy it, reload it or press Back, and you see the same thing.\par}
+\end{minipage}\par\smallskip
+
 \begin{why}
 Pure helpers can be unit-tested without a browser (they have their own Vitest files). Putting
 view state in the URL means a filtered list can be bookmarked or shared, a reload keeps it, and
@@ -339,6 +390,29 @@ Refetching everything is simple and always correct. Precise invalidation (refres
 list after marking a book damaged) saves a few small requests, but a missed key shows stale data.
 For a library this size, correctness wins.
 \end{note}
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  st/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    minimum height=10mm,text width=24mm},
+  hi/.style={st,draw=accent,fill=accentsoft},
+  wr/.style={st,draw=warn,fill=warnsoft},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[st] (fetch) {\textbf{fetching}\\first use of a key};
+  \node[hi,right=14mm of fetch] (fresh) {\textbf{fresh}\\served from the cache};
+  \node[st,below=10mm of fresh] (stale) {\textbf{stale}\\after 30 s, or invalidated};
+  \node[st,below=10mm of fetch] (refetch) {\textbf{refetching}\\shows the old data meanwhile};
+  \node[wr,right=14mm of stale,text width=31mm] (write) {\textbf{a write succeeds}\\\texttt{invalidateQueries()}};
+  \draw[ar] (fetch) -- node[above,font=\tiny\sffamily]{answer} (fresh);
+  \draw[ar] (fresh) -- node[right,font=\tiny\sffamily]{time passes} (stale);
+  \draw[ar] (write) -- node[above,font=\tiny\sffamily]{every key} (stale);
+  \draw[ar] (stale) -- node[above,font=\tiny\sffamily]{next use} (refetch);
+  \draw[ar] (refetch.north east) -- node[above left,font=\tiny\sffamily]{answer} (fresh.south west);
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: the life of one cache entry. A successful write marks every entry stale, so every table and count refreshes on its own.\par}
+\end{minipage}\par\smallskip
 
 \subsubsection{Forms that let the server decide}
 The Add book dialog only checks that fields are filled in. The real rules (unique ID, at least
@@ -499,6 +573,26 @@ mutationFn: async ({ action, ids }: { action: BulkAction; ids: number[] }): Prom
 onSettled: () => client.invalidateQueries(),
 \end{lstlisting}
 
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  b/.style={draw=rule,fill=white,rounded corners=2pt,align=center,minimum height=7mm,text width=26mm},
+  ok/.style={b,draw=good,fill=goodsoft},
+  bad/.style={b,draw=warn,fill=warnsoft},
+  res/.style={b,draw=accent,fill=accentsoft,text width=34mm,minimum height=16mm},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[b,minimum height=30mm,text width=20mm] (sel) {\textbf{selected}\\books\\1, 2, 3, 4};
+  \node[ok,right=12mm of sel,yshift=11mm] (r2) {POST /books/2/lost\\200};
+  \node[bad,below=2mm of r2] (r1) {POST /books/1/lost\\409 still on loan};
+  \node[ok,below=2mm of r1] (r3) {POST /books/3/lost\\200};
+  \node[ok,below=2mm of r3] (r4) {POST /books/4/lost\\200};
+  \node[res,right=12mm of r1,yshift=-4mm] (out) {\texttt{allSettled}\\done: 3\\failed: book 1, with the server's reason};
+  \foreach \n in {r1,r2,r3,r4} {\draw[ar] (sel.east) -- (\n.west); \draw[ar] (\n.east) -- (out.west);}
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: one request per book, all awaited. The toast reports exactly what happened: 3 marked lost, 1 refused.\par}
+\end{minipage}\par\smallskip
+
 The result tells the user exactly what happened: \enquote{3 marked lost, 1 refused: book 1 is
 still on loan}.
 
@@ -544,6 +638,58 @@ app.layer(cors())
   \item A path that is not a file, such as \texttt{/books}, gets `index.html`. The browser-side
     router (Lesson 21) then reads the URL and shows the Books page.
 \end{itemize}
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  b/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    minimum height=9mm,text width=24mm},
+  hi/.style={b,draw=accent,fill=accentsoft},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted},
+  lbl/.style={font=\sffamily\small\bfseries,anchor=west}]
+  % development
+  \node[lbl] at (0,0) {Development: two servers};
+  \node[b] (br1) at (1.4,-1.2) {browser\\\texttt{localhost:5173}};
+  \node[b,right=10mm of br1] (vite) {Vite dev server\\UI with hot reload};
+  \node[hi,right=16mm of vite] (api1) {\texttt{libris serve}\\\texttt{:3000/api}};
+  \draw[ar] (br1) -- (vite);
+  \draw[ar] (vite) -- node[above,font=\tiny\sffamily]{proxy \texttt{/api}} (api1);
+  % production
+  \node[lbl] at (0,-2.6) {Production: one binary, one port};
+  \node[b] (br2) at (1.4,-3.8) {browser\\\texttt{127.0.0.1:3000}};
+  \node[hi,right=10mm of br2,text width=60mm] (one) {\texttt{libris serve}: \texttt{/api/*} goes to the API router,\\everything else to the files in \texttt{web/dist}};
+  \draw[ar] (br2) -- (one);
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: in development Vite serves the UI and forwards API calls; in production the Rust binary serves both, from one origin.\par}
+\end{minipage}\par\smallskip
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  q/.style={draw=accent,fill=accentsoft,diamond,aspect=2.4,inner sep=1pt,align=center},
+  res/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=27mm,minimum height=8mm},
+  bad/.style={res,draw=warn,fill=warnsoft},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[res] (req) {a request for a path};
+  \node[q,below=5mm of req] (api) {starts with\\\texttt{/api}?};
+  \node[q,below=7mm of api] (route) {an API route\\matches?};
+  \node[res,right=12mm of route] (handler) {the handler answers\\(JSON)};
+  \node[bad,below=5mm of route] (j404) {JSON 404\\\texttt{route\_not\_found}};
+  \node[q,left=30mm of route] (file) {a file in\\\texttt{web/dist}?};
+  \node[res,below=6mm of file,xshift=-15mm] (serve) {serve the file\\(JS, CSS, images)};
+  \node[res,below=6mm of file,xshift=15mm] (index) {\texttt{index.html}, 200\\the UI shows the page};
+  \draw[ar] (req) -- (api);
+  \draw[ar] (api) -- node[right,font=\tiny\sffamily]{yes} (route);
+  \draw[ar] (api.west) -| node[above,pos=0.25,font=\tiny\sffamily]{no} (file.north);
+  \draw[ar] (route) -- node[above,font=\tiny\sffamily]{yes} (handler);
+  \draw[ar] (route) -- node[right,font=\tiny\sffamily]{no} (j404);
+  \draw[ar] (file.south) -- node[left,font=\tiny\sffamily]{yes} (serve.north);
+  \draw[ar] (file.south) -- node[right,font=\tiny\sffamily]{no} (index.north);
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: how \texttt{libris serve} answers any path. A reload of \texttt{/books} lands on \texttt{index.html}; a mistyped API URL stays a JSON 404.\par}
+\end{minipage}\par\smallskip
 
 \begin{note}[A bug found on the way]
 The first version used `not_found_service` for the `index.html` fallback. It served the right

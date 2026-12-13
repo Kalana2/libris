@@ -1,3 +1,4 @@
+\usetikzlibrary{shapes.geometric}
 \chapter{An MCP server for AI agents}
 
 The CLI serves people at a terminal, and the web UI serves people in a browser. This chapter adds a
@@ -15,6 +16,7 @@ to it through the child's standard input and output. Every message is one line o
 \term{JSON-RPC 2.0}: a request has an `id`, a `method` and `params`, and the reply carries the
 same `id` with either a `result` or an `error`.
 
+\par\noindent\begin{minipage}{\linewidth}
 \begin{center}
 \begin{tikzpicture}[font=\sffamily\small,
   box/.style={draw=rule,line width=0.6pt,rounded corners=3pt,minimum height=12mm,align=center,
@@ -31,7 +33,31 @@ same `id` with either a `result` or an `error`.
 \end{center}
 
 A conversation starts with an `initialize` handshake, then `tools/list` (what can you do?), then
-any number of `tools/call` requests. One call and its answer look like this:
+any number of `tools/call` requests. 
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  head/.style={draw=rule,line width=0.6pt,rounded corners=2pt,minimum width=30mm,minimum height=8mm,align=center},
+  req/.style={-{Stealth[length=2mm]},line width=0.6pt,color=accent},
+  rep/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted,dashed},
+  lab/.style={inner sep=2pt,font=\scriptsize\ttfamily}]
+  \node[head,fill=cmpsoft] (a) at (0,0) {\textbf{Agent app}};
+  \node[head,fill=accentsoft,draw=accent] (s) at (9,0) {\textbf{libris mcp}};
+  \draw[color=rule,line width=0.8pt] (a.south) -- (0,-7.4);
+  \draw[color=rule,line width=0.8pt] (s.south) -- (9,-7.4);
+  \draw[req] (0,-1.0) -- node[lab,above]{initialize: protocol version, client info} (9,-1.0);
+  \draw[rep] (9,-1.7) -- node[lab,above]{result: server libris, tools capability} (0,-1.7);
+  \draw[req] (0,-2.4) -- node[lab,above]{notifications/initialized (no reply)} (9,-2.4);
+  \draw[req] (0,-3.4) -- node[lab,above]{tools/list} (9,-3.4);
+  \draw[rep] (9,-4.1) -- node[lab,above]{result: 13 tools, schemas and hints} (0,-4.1);
+  \draw[req] (0,-5.1) -- node[lab,above]{tools/call search\_books, query dune} (9,-5.1);
+  \draw[rep] (9,-5.8) -- node[lab,above]{result: structuredContent, isError false} (0,-5.8);
+  \node[font=\scriptsize\sffamily,color=muted] at (4.5,-6.7) {\dots any number of further tools/call requests, one JSON line each};
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: one MCP conversation over stdio. Solid arrows are requests on stdin, dashed arrows are replies on stdout.\par}
+\end{minipage}\par\smallskip
+
+One call and its answer look like this:
 
 \begin{lstlisting}[style=plain,language={}]
 -> {"jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -218,6 +244,35 @@ fn clamp_limit(limit: Option<usize>) -> usize {
 \subsubsection{Two kinds of failure}
 MCP separates them, and Libris uses both on purpose:
 
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  q/.style={draw=accent,fill=accentsoft,diamond,aspect=2.6,inner sep=1pt,align=center},
+  box/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=30mm,minimum height=9mm},
+  proto/.style={box,draw=warn,fill=warnsoft},
+  tool/.style={box,draw=cmp,fill=cmpsoft},
+  ok/.style={box,draw=good,fill=goodsoft},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[box] (in) {a \texttt{tools/call} request};
+  \node[q,below=5mm of in] (known) {is the tool\\known?};
+  \node[q,below=7mm of known] (args) {do the arguments\\fit the schema?};
+  \node[q,below=7mm of args] (rule) {does the service\\accept it?};
+  \node[ok,below=5mm of rule] (done) {\textbf{result}\\\texttt{isError: false}};
+  \node[proto,right=28mm of known] (perr) {\textbf{protocol error}\\JSON-RPC \texttt{error}};
+  \node[tool,right=28mm of args] (terr1) {\textbf{tool error}\\\texttt{isError: true}\\lists the valid values};
+  \node[tool,right=28mm of rule] (terr2) {\textbf{tool error}\\\texttt{isError: true}\\the service's reason};
+  \draw[ar] (in) -- (known);
+  \draw[ar] (known) -- node[right,font=\tiny\sffamily]{yes} (args);
+  \draw[ar] (args) -- node[right,font=\tiny\sffamily]{yes} (rule);
+  \draw[ar] (rule) -- node[right,font=\tiny\sffamily]{yes} (done);
+  \draw[ar] (known) -- node[above,font=\tiny\sffamily]{no} (perr);
+  \draw[ar] (args) -- node[above,font=\tiny\sffamily]{no: status banana} (terr1);
+  \draw[ar] (rule) -- node[above,font=\tiny\sffamily]{no: still on loan} (terr2);
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: where a call can fail. Only an unknown tool is the caller's protocol mistake; everything the model can fix comes back as a tool error it reads.\par}
+\end{minipage}\par\smallskip
+
 \begin{center}
 \small
 \begin{tabularx}{\linewidth}{@{}l X X@{}}
@@ -284,6 +339,32 @@ user's confirmation:
 \bottomrule
 \end{tabularx}
 \end{center}
+
+Applied to all thirteen tools of Lessons 27 to 30 (every tool also says \texttt{open\_world\_hint = false}: nothing leaves the library):
+
+\begin{center}
+\small
+\begin{tabular}{@{}l l c c c@{}}
+\toprule
+\textbf{Tool} & \textbf{Kind} & \textbf{read-only} & \textbf{destructive} & \textbf{idempotent}\\
+\midrule
+\texttt{library\_summary} & read & \textcolor{good}{yes} & \textcolor{muted}{--} & \textcolor{muted}{--}\\
+\texttt{search\_books} & read & \textcolor{good}{yes} & \textcolor{muted}{--} & \textcolor{muted}{--}\\
+\texttt{get\_book} & read & \textcolor{good}{yes} & \textcolor{muted}{--} & \textcolor{muted}{--}\\
+\texttt{list\_loans} & read & \textcolor{good}{yes} & \textcolor{muted}{--} & \textcolor{muted}{--}\\
+\texttt{list\_members} & read & \textcolor{good}{yes} & \textcolor{muted}{--} & \textcolor{muted}{--}\\\midrule
+\texttt{add\_book} & write & \textcolor{muted}{no} & \textcolor{muted}{no} & \textcolor{muted}{no}\\
+\texttt{add\_member} & write & \textcolor{muted}{no} & \textcolor{muted}{no} & \textcolor{muted}{no}\\
+\texttt{lend\_book} & write & \textcolor{muted}{no} & \textcolor{muted}{no} & \textcolor{muted}{no}\\
+\texttt{return\_loan} & write & \textcolor{muted}{no} & \textcolor{muted}{no} & \textcolor{good}{yes}\\
+\texttt{mark\_book\_damaged} & write & \textcolor{muted}{no} & \textcolor{muted}{no} & \textcolor{good}{yes}\\
+\texttt{repair\_book} & write & \textcolor{muted}{no} & \textcolor{muted}{no} & \textcolor{good}{yes}\\
+\texttt{mark\_book\_lost} & write & \textcolor{muted}{no} & \textcolor{warn}{\textbf{yes}} & \textcolor{good}{yes}\\
+\texttt{remove\_book} & write & \textcolor{muted}{no} & \textcolor{warn}{\textbf{yes}} & \textcolor{good}{yes}\\
+\bottomrule
+\end{tabular}
+\end{center}
+{\centering\small\sffamily\color{muted} Table: the effect hints of every tool. Destructive tools are the ones an agent app should confirm with the user first. (Lesson 40 later adds a sixth read-only tool, \texttt{recent\_activity}.)\par}
 
 The defaults assume the worst, so Libris states every hint explicitly. Repairing a book is a
 change, but a reversible one; marking it lost is final:

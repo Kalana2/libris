@@ -35,6 +35,24 @@ meantime. \term{tokio} is the scheduler that decides which paused task runs next
 `main` stays an ordinary function: `serve` builds the runtime itself and blocks on the server. So
 only the code that needs async is async, and the CLI commands stay plain synchronous code.
 
+\begin{center}
+\begin{tikzpicture}[x=6.2mm,y=7mm,run/.style={fill=accentsoft,draw=accent,line width=0.5pt},
+  wait/.style={fill=codebg,draw=rule,line width=0.5pt,dashed}]
+  \foreach \y/\n in {0/A,-1/B,-2/C} \node[flbl,anchor=east] at (-0.2,\y+0.3) {request \n};
+  % request A
+  \draw[run] (0,0) rectangle (2,0.6); \draw[wait] (2,0) rectangle (6,0.6); \draw[run] (6,0) rectangle (7.5,0.6);
+  % request B
+  \draw[wait] (0,-1) rectangle (2,-0.4); \draw[run] (2,-1) rectangle (4,-0.4); \draw[wait] (4,-1) rectangle (9,-0.4); \draw[run] (9,-1) rectangle (10.5,-0.4);
+  % request C
+  \draw[wait] (0,-2) rectangle (4,-1.4); \draw[run] (4,-2) rectangle (6,-1.4); \draw[wait] (6,-2) rectangle (7.5,-1.4); \draw[run] (7.5,-2) rectangle (9,-1.4);
+  \draw[farr] (0,-2.5) -- (11.5,-2.5) node[flbl,right] {time};
+  \node[flbl] at (1,0.3) {runs}; \node[flbl] at (4,0.3) {awaits the network};
+  \fill[accentsoft,draw=accent] (13,0) rectangle (13.6,0.6); \node[flbl,anchor=west] at (13.8,0.3) {running on the thread};
+  \fill[codebg,draw=rule,dashed] (13,-1) rectangle (13.6,-0.4); \node[flbl,anchor=west] at (13.8,-0.7) {paused at \texttt{.await}};
+\end{tikzpicture}
+\figcaption{One worker thread, three requests: whenever one waits for the network, tokio runs another.}
+\end{center}
+
 \begin{compare}
 This is Python's `asyncio` (an event loop running coroutines) with one important difference: a
 Rust `async fn` does nothing until it is awaited or spawned. Calling it only builds a value (a
@@ -66,6 +84,26 @@ pub type AppState<S> = Arc<Mutex<LibraryService<S>>>;
     service without locking it first, because the data lives \emph{inside} the mutex.
 \end{itemize}
 
+\begin{center}
+\begin{minipage}{\linewidth}
+\centering
+\begin{tikzpicture}[node distance=4mm and 10mm]
+  \node[fbox] (a) {request A\\ \scriptsize holds the lock};
+  \node[fbox,below=of a] (b) {request B\\ \scriptsize waits for the lock};
+  \node[fbox,below=of b] (c) {request C\\ \scriptsize waits for the lock};
+  \node[fcore,right=14mm of b,text width=56mm,minimum height=26mm] (arc) {};
+  \node[font=\sffamily\scriptsize,color=accentdark,anchor=north west] at (arc.north west) {\texttt{Arc}: shared ownership, count = 3};
+  \node[fbox,text width=44mm,minimum height=15mm] (mx) at ($(arc.center)+(0,-0.15)$) {};
+  \node[font=\sffamily\scriptsize,color=muted,anchor=north west] at (mx.north west) {\texttt{Mutex}: one user at a time};
+  \node[fgood,font=\sffamily\scriptsize] at ($(mx.center)+(0,-0.15)$) {\texttt{LibraryService}};
+  \draw[farr] (a.east) -- (arc.west |- a.east);
+  \draw[farr,dashed] (b.east) -- (arc.west);
+  \draw[farr,dashed] (c.east) -- (arc.west |- c.east);
+\end{tikzpicture}
+\figcaption{Every request owns a pointer to the same service; the mutex lets them use it one at a time.}
+\end{minipage}
+\end{center}
+
 Handlers receive what they need through \term{extractors}, function parameters that axum fills
 in from the request:
 
@@ -82,6 +120,28 @@ where
     Ok(Json(BookDto::from(&book)))
 }
 \end{lstlisting}
+
+\begin{center}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=4mm and 4mm]
+  \node[fbox] (req) {\texttt{GET /api/books/7}};
+  \node[fbox,right=of req] (cors) {CORS\\ layer};
+  \node[fbox,right=of cors] (route) {router:\\ \texttt{/books/\{id\}}};
+  \node[fbox,right=of route,text width=26mm] (ext) {extractors:\\ \texttt{State}, \texttt{AppPath<u32>}};
+  \node[fcore,right=of ext,text width=24mm] (h) {handler \texttt{get\_book}:\\ lock, call service};
+  \node[fgood,above right=1mm and 5mm of h] (ok) {\texttt{200} + \texttt{BookDto} JSON};
+  \node[fwarn,below right=1mm and 5mm of h,text width=27mm] (err) {\texttt{ApiError}: status + \texttt{\{"error", "message"\}}};
+  \node[fwarn,below=7mm of ext,text width=26mm] (rej) {\texttt{/books/abc}: rejected, \texttt{400 invalid\_path}};
+  \draw[farr] (req) -- (cors);
+  \draw[farr] (cors) -- (route);
+  \draw[farr] (route) -- (ext);
+  \draw[farr] (ext) -- (h);
+  \draw[farr] (h.east) -- (ok.west);
+  \draw[farr] (h.east) -- (err.west);
+  \draw[farr,color=warn] (ext) -- (rej);
+\end{tikzpicture}}
+\figcaption{A request's path through axum. Both outcomes become a response through \texttt{IntoResponse}.}
+\end{center}
 
 The response is a \term{DTO} (data transfer object): a separate struct describing the JSON,
 with `#[derive(Serialize)]`. The domain `Book` has no serde derives at all.
@@ -136,6 +196,24 @@ HTTP/1.1 409 Conflict
 {"error": "book_still_borrowed", "message": "book 1 is still on loan"}
 \end{lstlisting}
 
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Status} & \textbf{Meaning for the client} & \textbf{LibrisError variants}\\
+\midrule
+\texttt{404} & it does not exist & \texttt{BookNotFound}, \texttt{MemberNotFound}, \texttt{LoanNotFound}, \texttt{UserNotFound}, \texttt{TokenNotFound}\\
+\texttt{409} & it exists, but its state forbids this & \texttt{BookAlreadyBorrowed}, \texttt{BookNotBorrowed}, \texttt{BookLost}, \texttt{BookDamaged}, \texttt{BookNotDamaged}, \texttt{LoanAlreadyReturned}, \texttt{BookStillBorrowed}, \texttt{Duplicate...}\\
+\texttt{422} & the values break a rule & \texttt{EmptyName}, \texttt{NameTooLong}, \texttt{InvalidEmail}, \texttt{MissingField}, \texttt{InvalidPages}, \texttt{DueBeforeLoan}, \texttt{ReturnBeforeLoan}, \texttt{DateOutOfRange}, \texttt{InvalidUsername}, \texttt{Password...}, \texttt{InvalidTokenName}\\
+\texttt{401} & who are you? (Chapter 6) & \texttt{Unauthenticated}, \texttt{InvalidCredentials}\\
+\texttt{403} & known, but not allowed (Chapter 6) & \texttt{ReadOnlyToken}\\
+\texttt{500} & the server failed; retry later & \texttt{Storage}\\
+\bottomrule
+\end{tabularx}
+\figcaption{The status map in \texttt{src/web/error.rs} as it stands today. The 401 and 403 rows arrived with accounts.}
+\end{center}
+
+
 \begin{why}
 Clients react to `error`, never to `message`, so messages can be reworded freely. Storage errors
 are logged on the server and sent to clients only as \enquote{internal storage error}, because
@@ -179,6 +257,23 @@ standard \texttt{\{"error", "message"\}} shape:
 pub struct AppJson<T>(pub T);
 \end{lstlisting}
 
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}X l l@{}}
+\toprule
+\textbf{What was wrong with the request} & \textbf{Status} & \textbf{\texttt{error} code}\\
+\midrule
+the body is not valid JSON & \texttt{400} & \texttt{invalid\_json}\\
+no \texttt{content-type: application/json} header & \texttt{415} & \texttt{invalid\_json}\\
+a field is missing, has the wrong type, or is unknown & \texttt{422} & \texttt{invalid\_json}\\
+a path value is not a number (\texttt{/books/abc}) & \texttt{400} & \texttt{invalid\_path}\\
+a query value is malformed (\texttt{?date=tomorrow}) & \texttt{400} & \texttt{invalid\_query}\\
+the URL matches no route & \texttt{404} & \texttt{route\_not\_found}\\
+\bottomrule
+\end{tabularx}
+\figcaption{Rejected before the library is reached: axum picks the status, \texttt{ApiError} gives it the standard JSON shape.}
+\end{center}
+
 \begin{why}
 `deny_unknown_fields` catches typos at the boundary. Without it, \texttt{\{"titel": "Dune"\}}
 would be accepted and the book created without its title check ever seeing the mistake (it would
@@ -204,19 +299,33 @@ Three use cases share the same steps (get, change, store), so the change itself 
 closure:
 
 \begin{lstlisting}
+/// Applies `change` to a copy of the book and stores the copy only if
+/// the change succeeded. Returns the book as stored.
 fn change_book<S: BookRepository>(
     store: &mut S,
     id: BookId,
     change: impl FnOnce(&mut Book) -> Result<(), LibrisError>,
-) -> Result<(), LibrisError> {
+) -> Result<Book, LibrisError> {
     let mut book = store.get_book(id)?;
     change(&mut book)?;
-    store.update_book(book)
+    store.update_book(book.clone())?;
+    Ok(book)
 }
 
 // Book::repair is a method, and a method is a function: pass it directly.
-self.store.transaction(|store| change_book(store, id, Book::repair))
+pub fn repair_book(&mut self, origin: &Origin, id: BookId) -> Result<(), LibrisError> {
+    self.store.transaction(|store| {
+        let book = change_book(store, id, Book::repair)?;
+        store.add_event(Event::new(origin, Action::BookRepaired, book_subject(&book)))
+    })
+}
 \end{lstlisting}
+
+\begin{note}[How this looks today]
+In Lesson 18 `change_book` returned `()` and `repair_book` was one line. Since Lesson 40 every
+write takes an `origin` (who asked) and records an audit event in the same transaction, so
+`change_book` hands the stored book back for the event's description.
+\end{note}
 
 `impl FnOnce(&mut Book) -> Result<..>` means \enquote{any function or closure that takes a mutable
 book and may fail, called at most once}. The change runs on a copy and is stored only if it
@@ -250,6 +359,22 @@ A \term{layer} (from \texttt{tower}) wraps every route, like middleware in Expre
 same lesson added a fallback, so an unknown URL also answers in the JSON error shape
 (\texttt{route\_not\_found}), and documented every endpoint in the README. The chapter closed with
 \texttt{v1.1.0}.
+
+\begin{center}
+\begin{tikzpicture}[msg/.style={-{Stealth[length=2mm]},line width=0.6pt},
+  txt/.style={font=\sffamily\scriptsize,fill=white,inner sep=1.5pt,align=center}]
+  \node[fbox,text width=42mm] (b) at (0,0) {\textbf{Browser}\\ \scriptsize page from \texttt{localhost:5173}};
+  \node[fbox,text width=42mm] (s) at (10,0) {\textbf{Libris API}\\ \scriptsize \texttt{localhost:3000}};
+  \draw[color=rule,line width=1pt] (b.south) -- (0,-6.2);
+  \draw[color=rule,line width=1pt] (s.south) -- (10,-6.2);
+  \draw[msg,color=accent] (0,-1.1) -- node[txt,above] {1. \texttt{OPTIONS /api/books} (preflight)} node[txt,below]{\texttt{Origin: http://localhost:5173}} (10,-1.1);
+  \draw[msg,color=good] (10,-2.4) -- node[txt,above] {2. \texttt{204}, \texttt{Access-Control-Allow-Origin: http://localhost:5173}} node[txt,below]{\texttt{Allow-Methods: GET, POST, DELETE}} (0,-2.4);
+  \draw[msg,color=accent] (0,-3.7) -- node[txt,above] {3. the real \texttt{POST /api/books}} (10,-3.7);
+  \draw[msg,color=good] (10,-4.6) -- node[txt,above] {4. \texttt{201} + \texttt{Allow-Origin}: the page may read it} (0,-4.6);
+  \draw[msg,color=warn,dashed] (10,-5.7) -- node[txt,above] {a page from \texttt{evil.example}: no \texttt{Allow-Origin}, so the browser blocks it} (0,-5.7);
+\end{tikzpicture}
+\figcaption{A CORS preflight. The browser asks first; only listed origins get the header that lets the page proceed.}
+\end{center}
 
 \begin{why}
 The allowed origins are an explicit list, not \texttt{*}. A wildcard would let any web page you

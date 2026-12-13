@@ -1,11 +1,13 @@
-\chapter{Accounts and sign-in}
+\chapter{Accounts, sign-in and the audit log}
 
 Until now, `libris serve` listened only on `127.0.0.1` and asked nobody for a password. That is
 fine on your own laptop: anyone who can reach the port is already sitting at the machine. It stops
 being fine the moment the server is on the internet. Then anyone who finds the address could lend,
 remove and mark books lost. Before deployment, the server must know \emph{who} is asking. This
 chapter takes the first two steps: accounts with safely stored passwords (Lesson 35), then signing
-in with a session cookie, which the HTTP API now requires (Lesson 36).
+in with a session cookie, which the HTTP API now requires (Lesson 36). Later lessons add the
+web sign-in page, API tokens, MCP over HTTP and, last, an audit log that records who changed
+what (Lesson 40).
 
 % ============================================================================
 \lesson{35}{Librarian accounts}{migration 2, Argon2id hashing, salts, timing, the user CLI}{feat(auth): add librarian accounts with Argon2id password hashing}
@@ -1612,9 +1614,1157 @@ good compromise?
 \end{exercise}
 
 % ============================================================================
+\lesson{39}{MCP over HTTP}{streamable HTTP transport, stateless JSON mode, per-request authorisation, DNS rebinding, tower services in axum}{feat(mcp): serve the MCP tools over HTTP behind token auth}
+
+Since Lesson 27 an AI agent can use Libris, but only as a child process on the same machine:
+`libris mcp` talks over stdin and stdout. This lesson serves the same 13 tools over HTTP at
+`/api/mcp`, behind the sign-in of Lessons 36 to 38. An agent on another machine can now connect
+with one command:
+
+\begin{lstlisting}[style=plain,language={}]
+claude mcp add --transport http libris https://libris.example/api/mcp \
+  --header "Authorization: Bearer lbr_..."
+\end{lstlisting}
+
+The tools, their descriptions and their rules are exactly the ones from Chapter 4. What is new is
+the road a request travels to reach them, and how the credential travels with it. That road is the
+main subject of this lesson: first as one diagram, then layer by layer.
+
+\subsection{One request, end to end}
+
+Every request to Libris, from a browser, a script or an AI agent, takes the same road through the
+same layers. The diagram follows the three kinds of client from the top to the database file and
+back. Red and amber boxes are the places where a request can be turned away.
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  every node/.style={inner sep=3pt},
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center},
+  main/.style={box,text width=96mm},
+  col/.style={box,text width=56mm},
+  hot/.style={box,draw=accent,fill=accentsoft},
+  client/.style={box,fill=cmpsoft,text width=45mm,minimum height=14mm},
+  store/.style={box,fill=cmpsoft},
+  stop/.style={box,draw=warn,fill=warnsoft,text width=24mm},
+  bad/.style={box,draw=red!70!black,fill=red!6,text width=24mm},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted},
+  exit/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=red!70!black},
+  exitw/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=warn},
+  lbl/.style={font=\sffamily\tiny,color=muted}]
+  % clients
+  \node[client] (b) at (-52mm,0) {\textbf{Browser}\\ \texttt{Cookie: libris\_session=...}};
+  \node[client] (s) at (0,0) {\textbf{Script} (curl)\\ \texttt{Authorization: Bearer lbr\_...}};
+  \node[client] (g) at (52mm,0) {\textbf{AI agent} (Claude Code)\\ \texttt{Authorization: Bearer lbr\_...}\\ \texttt{POST /api/mcp} \texttt{tools/call}};
+  % main column
+  \node[main] (dns) at (-8mm,-22mm) {\textbf{1} DNS lookup $\rightarrow$ TCP connection};
+  \node[main,below=3.5mm of dns] (tls) {\textbf{2} TLS handshake (HTTPS): certificate checked, keys agreed};
+  \node[main,below=3.5mm of tls] (http) {\textbf{3} HTTP request: method, path, \texttt{Host}, \texttt{Cookie} or \texttt{Authorization}, JSON body\\ \emph{all encrypted inside TLS}};
+  \node[main,below=3.5mm of http] (router) {\textbf{4} axum router: CORS $\rightarrow$ \texttt{/api} $\rightarrow$ route match};
+  \node[hot,text width=96mm,below=3.5mm of router] (auth) {\textbf{5} Auth middleware, on every request\\
+    \texttt{Authorization} header? judged alone: SHA-256 $\rightarrow$ \texttt{api\_tokens}\\
+    else \texttt{Cookie}: SHA-256 $\rightarrow$ \texttt{sessions} $\rightarrow$ still valid?};
+  \node[bad] (e401) at (66mm,0 |- auth) {\textbf{401} unauthenticated};
+  \draw[ar] (b.south) -- ($(dns.north)+(-30mm,0)$);
+  \draw[ar] (s.south) -- ($(dns.north)+(8mm,0)$);
+  \draw[ar] (g.south) -- ($(dns.north)+(40mm,0)$);
+  \draw[ar] (dns) -- (tls); \draw[ar] (tls) -- (http); \draw[ar] (http) -- (router); \draw[ar] (router) -- (auth);
+  \draw[exit] (auth.east) -- (e401.west);
+  \node[lbl,align=center,below=0.5mm of e401] {no credential,\\ unknown or expired};
+  % REST column
+  \path (auth.south) ++(0,-11mm) coordinate (forky);
+  \coordinate (restx) at (-44mm,0);
+  \coordinate (mcpx) at (22mm,0);
+  \node[col,anchor=north] (rest) at (forky -| restx) {\textbf{6a} REST route, e.g. \texttt{POST /api/books/2/damaged}};
+  \node[col,below=3.5mm of rest] (ro) {read-only token and \texttt{POST} or \texttt{DELETE}?};
+  \node[stop,text width=22mm] (e403) at ($(ro.south)+(-16mm,-9mm)$) {\textbf{403}\\ token\_read\_only};
+  \node[box,text width=28mm] (handler) at ($(ro.south)+(14mm,-9mm)$) {handler (Chapter 2)};
+  \draw[exitw] (ro.south -| e403) -- node[left,lbl]{yes} (e403.north);
+  \draw[ar] (ro.south -| handler) -- node[right,lbl]{no} (handler.north);
+  % MCP column
+  \node[col,anchor=north] (m1) at (forky -| mcpx) {\textbf{6b} \texttt{/api/mcp}: read-only? put the \texttt{ReadOnlyAccess} marker on the request};
+  \node[col,below=3.5mm of m1] (m2) {rmcp \texttt{Host} check (DNS rebinding)};
+  \node[col,below=3.5mm of m2] (m3) {parse the JSON-RPC message};
+  \node[col,below=3.5mm of m3] (m4) {new \texttt{LibrisServer} around the \textbf{shared} service};
+  \node[col,below=3.5mm of m4] (m5) {\texttt{list\_tools} / \texttt{call\_tool} filter by \texttt{read\_only\_hint}};
+  \node[stop,text width=17mm] (e4xx) at (68mm,0 |- m2) {\textbf{4xx}\\ foreign Host};
+  \node[bad,text width=17mm] (e32600) at (68mm,0 |- m5) {\textbf{-32600}\\ read-only};
+  \draw[ar] (m1) -- (m2); \draw[ar] (m2) -- (m3); \draw[ar] (m3) -- (m4); \draw[ar] (m4) -- (m5);
+  \draw[exitw] (m2.east) -- (e4xx.west);
+  \draw[exit] (m5.east) -- (e32600.west);
+  \draw[ar] (auth.south) ++(-36mm,0) -- (rest.north -| -44mm,0) node[pos=0.5,left,lbl]{REST};
+  \draw[ar] (auth.south) ++(30mm,0) -- (m1.north -| 22mm,0) node[pos=0.5,right,lbl]{MCP};
+  % merge
+  \path (m5.south) ++(0,-8mm) coordinate (svcy);
+  \coordinate (svcx) at (-8mm,0);
+  \node[store,text width=96mm,anchor=north] (svc) at (svcy -| svcx) {\textbf{7} \texttt{LibraryService} $\rightarrow$ transaction $\rightarrow$ \texttt{SqliteStore} $\rightarrow$ \texttt{libris.db} (WAL)};
+  \node[main,below=3.5mm of svc] (resp) {\textbf{8} Response, back up the same road and encrypted again:\\ status + JSON, or a JSON-RPC result or error; \texttt{Set-Cookie} on login};
+  \draw[ar] (handler.south) -- (handler.south |- svc.north);
+  \draw[ar] (m5.south) -- (m5.south |- svc.north);
+  \draw[ar] (svc) -- (resp);
+\end{tikzpicture}
+\end{center}
+
+The numbered steps below walk through the same diagram, with the code at each layer.
+
+\subsubsection{The three clients}
+Each kind of client keeps its credential in a different place, and that is the main difference
+between them:
+
+\begin{itemize}
+  \item \textbf{A browser} got a session cookie from `POST /api/login` (Lesson 36). The browser's
+    cookie jar stores it and attaches it to every request to the same site by itself. Page scripts
+    cannot read it (`HttpOnly`).
+  \item \textbf{A script} was given a token by `libris token create` (Lesson 38), usually through an
+    environment variable, and puts it in an `Authorization` header itself.
+  \item \textbf{An AI agent} (Claude Code) keeps the token in its MCP configuration, from the
+    `--header` option above, and sends it with every MCP request.
+\end{itemize}
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{24mm}
+  >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+ & \textbf{Session cookie} & \textbf{API token} & \textbf{stdio (\texttt{libris mcp})}\\
+\midrule
+Who uses it & A person in the web UI & Scripts, and agents over HTTP & An agent on the same machine\\
+How it travels & \texttt{Cookie} header, added by the browser & \texttt{Authorization: Bearer} header,
+  added by the program & No credential: stdin and stdout of a child process\\
+Where it is checked & \texttt{require\_auth}, every request & \texttt{require\_auth} or
+  \texttt{require\_auth\_for\_mcp}, every request & Nowhere: whoever runs the binary has the file\\
+Stored as & SHA-256 hash in \texttt{sessions} & SHA-256 hash in \texttt{api\_tokens} & Nothing\\
+Expiry & 12 hours & None & None\\
+Revocation & Sign out, or remove the user & \texttt{libris token revoke}, or remove the user & Stop
+  the process\\
+CSRF exposure & Yes, blocked by \texttt{SameSite=Strict} & None: browsers never add it by
+  themselves & None\\
+Read-only possible & No & Yes, \texttt{-{}-read-only} & No: all 13 tools\\
+Failure response & \texttt{401 unauthenticated} & \texttt{401}; \texttt{403} or JSON-RPC
+  \texttt{-32600} when read-only & Not applicable\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{1 and 2. DNS, TCP and TLS: what HTTPS adds}
+The client looks up the server's name (DNS), opens a TCP connection, and then runs the \term{TLS}
+handshake. HTTPS is simply HTTP spoken inside that TLS connection. TLS adds three things, and a
+credential depends on all of them:
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{24mm}
+  >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Property} & \textbf{Plain HTTP across a network} & \textbf{HTTPS}\\
+\midrule
+Encryption & Path, \texttt{Cookie} and \texttt{Authorization} headers and body cross the network
+  as readable text. Anyone in between (same Wi-Fi, any router on the way) can copy the token and
+  \emph{is you} until it expires or is revoked. & Everything after the handshake is unreadable on
+  the way: path, every header, body. Only the server's name and IP address stay visible.\\
+Server identity & Nothing proves who answers: a fake server can collect tokens. & A certificate
+  proves the server really is \texttt{libris.example}.\\
+Integrity & Requests and answers can be changed on the way. & Any change on the way is
+  detected.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Where TLS sits in each environment:
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{32mm}
+  >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Environment} & \textbf{TLS}\\
+\midrule
+Your machine (\texttt{127.0.0.1}) & None needed: the traffic never leaves the computer. Browsers
+  count \texttt{localhost} as secure, so the \texttt{Secure} cookie still works.\\
+The \texttt{Secure} cookie flag & The browser sends the session cookie only over HTTPS (or to
+  \texttt{localhost}), never over plain HTTP on a network.\\
+Fly.io (Lesson 42) & The platform's proxy holds the certificate and ends TLS; it forwards the
+  request to Libris over its private network. On the internet, every request is encrypted.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{3. The HTTP request}
+Inside the encrypted connection, the request is plain text. For the three clients:
+
+\begin{lstlisting}[style=plain,language={}]
+Browser:  GET /api/books HTTP/1.1
+          Host: libris.example
+          Cookie: libris_session=3f9a...            <- added by the browser
+
+Script:   POST /api/books/2/damaged HTTP/1.1
+          Host: libris.example
+          Authorization: Bearer lbr_9c1e...         <- added by the script
+          Content-Type: application/json
+
+          {}
+
+Agent:    POST /api/mcp HTTP/1.1
+          Host: libris.example
+          Authorization: Bearer lbr_7d20...         <- added by the agent
+          Content-Type: application/json
+          Accept: application/json, text/event-stream
+
+          {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+           "params": {"name": "mark_book_damaged", "arguments": {"book_id": 2}}}
+\end{lstlisting}
+
+Note the agent's request: an MCP call is always a `POST` with a JSON-RPC message in the body,
+whether the tool reads or writes. That detail decides how read-only tokens are handled below.
+
+\subsubsection{4. The axum router}
+The outermost layer is CORS (Lesson 19), which only matters for browsers calling from another
+origin. Then `nest("/api", ...)` and the route match pick where the request goes. Nothing here
+looks at the credential: an unknown URL is a 404 for everyone. The MCP endpoint is one more route,
+but a special one:
+
+\begin{lstlisting}
+// The MCP tools share the web API's service: one library, one lock.
+let mcp_tools = crate::mcp::http_service(state.clone());
+// ...
+// MCP over HTTP (Lesson 39): the same tools as `libris mcp`, for agents
+// on other machines, behind the same sign-in as the library.
+let mcp = Router::new()
+    .route_service("/mcp", mcp_tools)
+    .route_layer(middleware::from_fn_with_state(
+        auth_state,
+        auth::require_auth_for_mcp::<A>,
+    ));
+
+let api = public
+    .merge(library)
+    .merge(mcp)
+    .fallback(handlers::route_not_found);
+\end{lstlisting}
+
+`route` takes a handler, an `async fn` that axum calls with extractors. `route_service` takes a
+whole \term{tower service}: anything that turns a request into a response. rmcp's
+`StreamableHttpService` is such a service, with its own JSON-RPC parsing inside, so axum passes it
+the request as it is. Because axum, tower-http and rmcp all speak tower's `Service` trait, a
+complete MCP server plugs in like a single route, and the auth middleware wraps it like any other.
+
+\subsubsection{5. The auth middleware: the credential is checked here, every time}
+Both middlewares start with the same function from Lesson 38:
+
+\begin{lstlisting}
+fn access<A>(auth: &AuthState<A>, headers: &HeaderMap) -> Result<Access, ApiError>
+where
+    A: UserRepository + SessionRepository + TokenRepository,
+{
+    if let Some(bearer) = bearer_token(headers) {
+        let token = bearer.ok_or(LibrisError::Unauthenticated)?;
+        let found = lock(auth).token_access(&token)?;
+        return Ok(Access {
+            user: found.user().clone(),
+            read_only: found.read_only(),
+        });
+    }
+    let token = session_token(headers).ok_or(LibrisError::Unauthenticated)?;
+    let user = lock(auth).session_user(&token, now())?;
+    Ok(Access {
+        user,
+        read_only: false,
+    })
+}
+\end{lstlisting}
+
+\begin{enumerate}
+  \item An `Authorization` header is judged alone (script and agent). Otherwise the
+    `libris_session` cookie is used (browser).
+  \item The token or cookie value is hashed with SHA-256. The plain value is never stored and never
+    compared directly; it only lives in this request's memory.
+  \item The hash is looked up in SQLite: the `api_tokens` table for a bearer token, the `sessions`
+    table for a cookie. A session must also not be expired (12 hours).
+  \item The result is an `Access`: who it is, and whether the credential is read-only.
+\end{enumerate}
+
+Then the two middlewares differ in how they apply \enquote{read-only}:
+
+\begin{lstlisting}
+// In front of the REST library routes (require_auth):
+let access = access(&auth, request.headers())?;
+// "Safe" methods (GET, HEAD, OPTIONS) only read, by the rules of HTTP.
+if access.read_only && !request.method().is_safe() {
+    return Err(LibrisError::ReadOnlyToken.into());
+}
+Ok(next.run(request).await)
+
+// In front of /api/mcp (require_auth_for_mcp):
+let access = access(&auth, request.headers())?;
+if access.read_only {
+    request.extensions_mut().insert(crate::mcp::ReadOnlyAccess);
+}
+Ok(next.run(request).await)
+\end{lstlisting}
+
+\subsection{Authentication is re-proven on every request}
+
+The server remembers nothing about a client between two requests, apart from what is in the
+database. There is no \enquote{this connection is signed in} flag in memory. Four consequences
+follow, and each is a feature:
+
+\begin{itemize}
+  \item \textbf{Every request proves itself again}: the header is read, hashed and looked up, every
+    time.
+  \item \textbf{A revoked token fails on the very next request}, even while the server keeps
+    running (Lesson 38's end-to-end run revoked a token from the CLI in the middle).
+  \item \textbf{Restarts and extra server processes sign nobody out}: any process that can read
+    \texttt{libris.db} accepts the same cookies and tokens.
+  \item \textbf{The plain token never reaches storage}: it exists in the client, encrypted on the
+    network, and in one request's memory. The database holds only SHA-256 hashes.
+\end{itemize}
+
+\begin{without}
+A server that remembered \enquote{signed in} in memory would need every revocation to reach every
+running process, would sign everyone out on each deploy, and would keep a stolen session alive
+for as long as its connection stayed open.
+\end{without}
+
+\subsection{How the credential reaches the MCP tools}
+
+For REST, the HTTP method tells whether a request reads or writes, so a read-only token is stopped
+in the middleware with \texttt{403 token\_read\_only}. For MCP that rule cannot work: every call
+is a `POST`, so a read-only token would be refused even for `library_summary`. The decision has to
+be made per tool, deep inside rmcp, long after the middleware has finished. The diagram shows how
+the credential's verdict gets there:
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    text width=62mm,inner sep=3pt},
+  hot/.style={box,draw=accent,fill=accentsoft},
+  quiet/.style={box,fill=cmpsoft},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted},
+  head/.style={font=\sffamily\small\bfseries}]
+  \node[head] (h1) at (-38mm,0) {Over HTTP (\texttt{/api/mcp})};
+  \node[head] (h2) at (38mm,0) {Over stdio (\texttt{libris mcp})};
+  \node[box,below=3mm of h1] (a1) {HTTP request headers: \texttt{Authorization: Bearer lbr\_...}};
+  \node[hot,below=3.5mm of a1] (a2) {\texttt{require\_auth\_for\_mcp}: \texttt{access()} finds a read-only token};
+  \node[hot,below=3.5mm of a2] (a3) {\texttt{request.extensions} gets the \texttt{ReadOnlyAccess} marker};
+  \node[box,below=3.5mm of a3] (a4) {rmcp copies \texttt{http::request::Parts} into \texttt{RequestContext.extensions}};
+  \node[hot,below=3.5mm of a4] (a5) {\texttt{is\_read\_only(\&context)} $=$ true};
+  \node[box,below=3.5mm of a5] (a6) {\texttt{list\_tools}: 5 read-only tools\\ \texttt{call\_tool}: refuses a write tool (\texttt{-32600})};
+  \node[quiet,below=3mm of h2] (b1) {JSON-RPC on stdin, from the agent app that started the process};
+  \node[quiet,below=3.5mm of b1] (b2) {No HTTP request, so no \texttt{Parts} in the context};
+  \node[quiet,below=3.5mm of b2] (b3) {\texttt{is\_read\_only(\&context)} $=$ false};
+  \node[quiet,below=3.5mm of b3] (b4) {All 13 tools: whoever started the binary can open \texttt{libris.db} anyway (the trust boundary)};
+  \foreach \x/\y in {a1/a2,a2/a3,a3/a4,a4/a5,a5/a6,b1/b2,b2/b3,b3/b4} \draw[ar] (\x) -- (\y);
+\end{tikzpicture}
+\end{center}
+
+\begin{lstlisting}
+/// Put on an HTTP request by the web layer when it was made with a read-only
+/// API token. Such a request sees, and may call, only the read-only tools.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadOnlyAccess;
+
+fn is_read_only(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .extensions
+        .get::<Parts>()
+        .is_some_and(|parts| parts.extensions.get::<ReadOnlyAccess>().is_some())
+}
+
+/// Whether a tool may be used: everything, or with a read-only token only
+/// the tools marked `read_only_hint = true` (Lesson 29's annotations).
+fn allowed(tool: &Tool, read_only: bool) -> bool {
+    !read_only
+        || tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false)
+}
+
+async fn list_tools(/* ... */) -> Result<ListToolsResult, ErrorData> {
+    reject_cursor(request.as_ref())?;
+    let read_only = is_read_only(&context);
+    let tools = self
+        .tool_router
+        .list_all()
+        .into_iter()
+        .filter(|tool| allowed(tool, read_only))
+        .collect();
+    Ok(ListToolsResult::with_all_items(tools))
+}
+
+async fn call_tool(/* ... */) -> Result<CallToolResponse, ErrorData> {
+    let read_only = is_read_only(&context);
+    let permitted = self
+        .tool_router
+        .get(&request.name)
+        .is_some_and(|tool| allowed(tool, read_only));
+    if read_only && !permitted {
+        return Err(ErrorData::invalid_request(
+            format!("tool {} needs a token that may write; this token is read-only", request.name),
+            None,
+        ));
+    }
+    self.tool_router
+        .call(ToolCallContext::new(self, request, context))
+        .await
+}
+\end{lstlisting}
+
+\term{Extensions} are a typed map that travels with a request: any layer can put a value in, and
+any later layer can ask for a value of that type. They carry the verdict from the middleware to
+the tool without the two knowing about each other. A read-only agent does not even \emph{see} the
+eight write tools, so it will not try them; and if it calls one anyway, the call is refused before
+the tool runs.
+
+\subsection{Three design decisions}
+
+\subsubsection{Read-only through the tool annotations, not the HTTP method}
+Every MCP call is a `POST`, so the method says nothing about reading or writing. The tools already
+declare it: `read_only_hint = true` on the five reading tools, written in Lesson 29 so that agent
+apps could decide what needs confirmation. The same annotations now carry permissions too: one fact,
+used twice, so they cannot drift apart.
+
+\subsubsection{Stateless JSON mode}
+rmcp's Streamable HTTP transport can work in two ways. In \enquote{legacy session} mode it gives
+each client a session ID, keeps state for it in memory, and answers over a Server-Sent Events
+stream so it can also push messages later. In stateless mode each HTTP request is a complete MCP
+exchange, and with `json_response` the answer is a plain JSON body:
+
+\begin{lstlisting}
+pub fn http_service<S>(
+    service: Arc<Mutex<LibraryService<S>>>,
+) -> StreamableHttpService<LibrisServer<S>, LocalSessionManager>
+where
+    S: Store + Send + 'static,
+{
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true);
+    StreamableHttpService::new(
+        move || Ok(LibrisServer::shared(service.clone())),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    )
+}
+\end{lstlisting}
+
+The trade-off: Libris gives up server push (a tool cannot report progress or send notifications
+later). Its tools answer at once, so nothing is lost. In exchange, no MCP state lives in memory: a
+restarted server, or a second one behind the same address, answers the next request exactly as
+the first would have, the same property authentication has above.
+
+\subsubsection{One shared service}
+The factory closure builds a fresh `LibrisServer` for each request. That is cheap, because the
+server only holds a clone of the `Arc` around the \emph{same} `Mutex<LibraryService>` the REST
+routes use. One library, one lock, whichever door a request came through: a write through MCP is
+seen at once through the REST API, and the two can never disagree.
+
+\begin{without}
+Two separate services over the same database would each need their own locking, and the
+transactions of Lesson 32 would only protect each door from itself.
+\end{without}
+
+\subsection{DNS rebinding and the Host check}
+
+A web page on \texttt{evil.example} cannot read answers from your local Libris: the browser's
+same-origin rules stop it. \term{DNS rebinding} is the trick around that. The attacker's DNS first
+points \texttt{evil.example} at their own server, then re-points the same name at
+\texttt{127.0.0.1}. The page's script now talks to the server on your machine, while the browser
+still believes it is talking to \texttt{evil.example}, so every request carries
+`Host: evil.example`. Checking the `Host` header defeats the trick: a request for a name the server
+does not answer to is refused.
+
+rmcp does this check by default, accepting only loopback names (\texttt{localhost},
+\texttt{127.0.0.1}, \texttt{::1}), which is right while `libris serve` listens on
+\texttt{127.0.0.1}. When Lesson 42 gives Libris a public name, that name must be added to the
+allowed hosts, or every MCP request will be refused.
+
+\begin{note}[stdio stays as it was]
+`libris mcp` over stdio needs no token and gets every tool. That is deliberate: whoever can start
+the binary on the machine can also open \texttt{libris.db} directly, so a token would protect
+nothing. Authentication matters where a request crosses a network, which is exactly where HTTP
+comes in. (The server still introduces itself as version 1.3.0 until the version bump of this
+chapter's release, v2.0.0.)
+\end{note}
+
+\begin{compare}
+This is the same arrangement as a Python web app that mounts a separate ASGI or WSGI application
+under a prefix (Starlette's `Mount`, Flask's `DispatcherMiddleware`) with authentication middleware
+in front of it, passing the user along in `request.state`. In C++, think of a chain of request
+filters where each one can stop the request or attach data for the next.
+\end{compare}
+
+\subsection{How it is tested}
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{38mm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Test} & \textbf{What it proves}\\
+\midrule
+A probe, first & A throwaway test sent one raw \texttt{tools/list} through the router and printed
+  the answer: \texttt{200}, \texttt{application/json}, a plain JSON-RPC body, no event stream. That
+  decided how the helper reads responses; then the probe was deleted.\\
+Needs a sign-in & No credential on \texttt{/api/mcp}: \texttt{401 unauthenticated}, like every
+  REST route.\\
+Signed-in agent & A read-write token lists all 13 tools; \texttt{mark\_book\_damaged} through MCP
+  is then visible through \texttt{GET /api/books/2} (one shared service); a session cookie works
+  too.\\
+Read-only token & Exactly 5 tool names: \texttt{get\_book}, \texttt{library\_summary},
+  \texttt{list\_loans}, \texttt{list\_members}, \texttt{search\_books}. A read works; a write is a
+  JSON-RPC error mentioning \enquote{read-only}, and the book stays available.\\
+Foreign \texttt{Host} & \texttt{Host: evil.example} gets a client error, even with a valid
+  cookie.\\
+curl end to end & The real binary and server, with the results below.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The tests send JSON-RPC through the router with `oneshot`, with no network. The `mcp` helper lets
+each test choose the credential and the `Host`:
+
+\begin{lstlisting}
+async fn mcp(
+    app: &TestApp,
+    credential: Option<(&str, &str)>,
+    host: &str,
+    method: &str,
+    params: Value,
+) -> (StatusCode, Value) {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let mut request = Request::post("/api/mcp")
+        .header("host", host)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some((name, value)) = credential {
+        request = request.header(name, value);
+    }
+    // ... oneshot, then the status and the parsed JSON body
+}
+\end{lstlisting}
+
+The signed-in agent test is the one that checks the architecture rather than a feature: a write
+made through one door is read back through the other, which only passes if both share one
+`LibraryService`.
+
+The end-to-end run used the real binary: an account, a book, a read-write and a read-only token,
+then `libris serve` and plain JSON-RPC requests with curl.
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{46mm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Request} & \textbf{Result}\\
+\midrule
+No credentials & \texttt{401} \texttt{\{"error":"unauthenticated","message":"sign in first"\}}\\
+\texttt{initialize}, read-write token & \texttt{serverInfo}: name \texttt{libris}, version
+  \texttt{1.3.0}\\
+\texttt{tools/list} & 13 tools with the read-write token, 5 with the read-only token\\
+\texttt{mark\_book\_lost}, read-only token & JSON-RPC error \texttt{-32600}: \enquote{tool
+  mark\_book\_lost needs a token that may write; this token is read-only}\\
+\texttt{library\_summary}, read-write token & Works: \texttt{books: 1, available: 1, ...}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{exercise}
+Send a request to \texttt{/api/mcp} with a valid session cookie \emph{and} a made-up
+\texttt{Authorization: Bearer lbr\_...} header. Before running it, predict the answer. (Lesson
+38's rule decides: an \texttt{Authorization} header is judged alone, so the request fails with
+\texttt{401} even though the cookie is valid.) Then check your prediction with curl.
+\end{exercise}
+
+\subsubsection{Try it with Claude Code}
+
+\begin{lstlisting}[style=plain,language={}]
+libris user add kala                                     # if you have no account yet
+TOKEN=$(libris token create --user kala --name claude --read-only)
+libris serve                                             # in another terminal
+claude mcp add --transport http libris-http http://127.0.0.1:3000/api/mcp \
+  --header "Authorization: Bearer $TOKEN"
+claude mcp list                                          # libris-http: ... Connected
+\end{lstlisting}
+
+Ask it which tools it has (five), then ask it to mark a book lost and see how it explains the
+refusal. Create a read-write token, connect again, and compare.
+
+% ============================================================================
+\lesson{40}{The audit log}{identity threaded through every layer, Unit of Work earning its keep, append-only history, request extensions}{feat(service): record every change in an audit log}
+
+Lessons 35 to 39 taught the server to ask \emph{who} is calling. It still forgot the answer the
+moment the request ended. If a book turned up marked lost, nobody could say who marked it, when,
+or through which door. An \term{audit log} closes that gap: every change records who made it and
+when, and the record is written in the \emph{same transaction} as the change, so the two can
+never disagree.
+
+The run at the end of this lesson shows the whole idea in five lines, newest first:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Actor} & \textbf{Action} & \textbf{Subject}\\
+\midrule
+\texttt{kala (token "agent")} & \texttt{book.damaged} & \texttt{book 1 "Dune"}\\
+\texttt{kala (token "agent")} & \texttt{book.returned} & \texttt{book 1 "Dune" (loan 1)}\\
+\texttt{kala} & \texttt{book.lent} & \texttt{book 1 "Dune" to member 1 "Alice Perera" (loan 1)}\\
+\texttt{command line} & \texttt{member.added} & \texttt{member 1 "Alice Perera"}\\
+\texttt{command line} & \texttt{book.added} & \texttt{book 1 "Dune"}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The damaged book came through MCP over HTTP, the return through the REST API with the same token,
+the loan through the web UI with a session cookie, and the two additions from the command line.
+Four different doors, one log, and each line names the right person. Making that true is the
+real work of this lesson: the identity has to travel from the door all the way down to the
+database.
+
+\subsection{The domain: who, when and what}
+
+Four small types in `src/domain/event.rs` carry the idea. The first says who:
+
+\begin{lstlisting}
+/// Who made a change. Every write in the library names one, so the audit
+/// log can always answer "who did this?".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Actor {
+    /// A librarian signed in with a password (the web UI).
+    Librarian(Username),
+    /// A program using one of a librarian's API tokens.
+    Token { user: Username, token: String },
+    /// Someone running `libris` commands on the machine itself.
+    CommandLine,
+    /// An AI agent running `libris mcp` on the machine itself (stdio).
+    LocalAgent,
+}
+
+impl fmt::Display for Actor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Actor::Librarian(user) => write!(f, "{user}"),
+            Actor::Token { user, token } => write!(f, "{user} (token {token:?})"),
+            Actor::CommandLine => f.write_str("command line"),
+            Actor::LocalAgent => f.write_str("local MCP agent"),
+        }
+    }
+}
+\end{lstlisting}
+
+An enum, not a string, because the four cases really are different things: a token actor carries
+\emph{two} names (the person and the token), the local ones carry none. The `Display` impl is the
+one place that decides how each reads in the log, and its `match` has no wildcard, so a fifth
+kind of actor would not compile until someone decides how it reads.
+
+The second type says who \emph{and when}:
+
+\begin{lstlisting}
+/// Where a write comes from: who made it and when (Unix time, seconds).
+/// The service takes one with every write instead of reading the clock or
+/// guessing the user, so tests can say exactly who and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    actor: Actor,
+    at: i64,
+}
+\end{lstlisting}
+
+This is the same move as `today` in Lesson 5 and `now` in Lesson 36: the service never reads the
+clock. The edge (CLI, handler, tool) reads it once and passes it in. A test can then say
+\enquote{alice, at exactly 1\,800\,000\,060} and check the log line to the second.
+
+The third type names the eight kinds of change, each with a stable stored name:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Stored name} & \textbf{Written by} & \textbf{Subject, for example}\\
+\midrule
+\texttt{book.added} & \texttt{add\_book} & \texttt{book 7 "Dune"}\\
+\texttt{book.removed} & \texttt{remove\_book} & \texttt{book 7 "Dune"} (the title survives the book)\\
+\texttt{book.lost} & \texttt{mark\_book\_lost} & \texttt{book 7 "Dune"}\\
+\texttt{book.damaged} & \texttt{mark\_book\_damaged} & \texttt{book 7 "Dune"}\\
+\texttt{book.repaired} & \texttt{repair\_book} & \texttt{book 7 "Dune"}\\
+\texttt{member.added} & \texttt{add\_member} & \texttt{member 2 "Alice Perera"}\\
+\texttt{book.lent} & \texttt{lend\_book} & \texttt{book 7 "Dune" to member 2 "Alice Perera" (loan 3)}\\
+\texttt{book.returned} & \texttt{return\_book} & \texttt{book 7 "Dune" (loan 3)}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The fourth, `Event`, is one line of the log. Two choices in it matter:
+
+\begin{lstlisting}
+pub struct Event {
+    at: i64,
+    actor: String,
+    action: Action,
+    subject: String,
+}
+
+impl Event {
+    /// `subject` says what was changed, in words: `book 7 "Dune"`.
+    pub fn new(origin: &Origin, action: Action, subject: impl Into<String>) -> Self {
+        Self {
+            at: origin.at(),
+            actor: origin.actor().to_string(),
+            action,
+            subject: subject.into(),
+        }
+    }
+    // ...
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{The actor is stored as text, not as a user ID.} If the account \texttt{alice} is
+    removed next year, her lines must still say \texttt{alice}. A foreign key would either block
+    the removal or lose the name. History records what was true at the time.
+  \item \textbf{The subject copies the title in.} A removed book's line still reads
+    \texttt{book 7 "Dune"}, not \texttt{book 7}. The same reasoning as Lesson 33's \enquote{loans
+    outlive a removed book}.
+\end{itemize}
+
+\subsection{Storage: part of the Store, on purpose}
+
+\begin{lstlisting}
+/// The audit log. Part of `Store`, so an event is written in the same
+/// transaction as the change it records: both are kept, or neither.
+pub trait EventRepository {
+    /// Appends one event.
+    fn add_event(&mut self, event: Event) -> Result<(), LibrisError>;
+
+    /// The newest `limit` events, newest first.
+    fn list_events(&self, limit: usize) -> Result<Vec<Event>, LibrisError>;
+}
+
+pub trait Store: BookRepository + MemberRepository + LoanRepository + EventRepository {
+    // transaction(...)
+}
+\end{lstlisting}
+
+Compare Lesson 35, where `UserRepository` was deliberately kept \emph{out} of `Store`. Accounts
+are not library data, and nothing writes a user and a book in one step. Events are the opposite:
+every library write must write one, inside the same transaction, and a transaction only spans
+what one `Store` holds. So the rule is not \enquote{small traits always} but \enquote{group what
+must change together}.
+
+There are only two methods. There is no \texttt{update\_event} and no \texttt{remove\_event}: the
+log is \term{append-only}. Code cannot rewrite history because the trait offers no way to.
+
+Each store implements it in its own way:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Store} & \textbf{How events are kept}\\
+\midrule
+\texttt{InMemoryStore} & A \texttt{Vec<Event>}, oldest first. Rollback comes free: the snapshot
+  clone of Lesson 32 includes the vector.\\
+\texttt{JsonStore} & The same vector in memory, saved to \texttt{events.json} (oldest first), and
+  included in the save at the end of a transaction.\\
+\texttt{SqliteStore} & An \texttt{events} table (migration 5), read with \texttt{ORDER BY id DESC
+  LIMIT ?1}.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{lstlisting}[style=plain,language={}]
+-- 5: the audit log. AUTOINCREMENT never reuses an id, so ids always
+-- grow in the order events happened, even after rows are deleted.
+CREATE TABLE events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    actor   TEXT    NOT NULL,
+    action  TEXT    NOT NULL,
+    subject TEXT    NOT NULL
+) STRICT;
+\end{lstlisting}
+
+Why sort by `id` and not by `at`? Two events in the same second have the same `at`, and a clock
+can be set back. The id is the true order in which the database accepted them. Plain
+\texttt{INTEGER PRIMARY KEY} may reuse the highest id after a delete; `AUTOINCREMENT` promises
+never to, so the order stays honest even if someone deletes rows by hand.
+
+\subsection{The service: every write is now a unit of work}
+
+Every write method gained an `origin` parameter and records its event. Even the simplest write
+is now two writes, so it runs in a transaction:
+
+\begin{lstlisting}
+pub fn add_book(&mut self, origin: &Origin, book: Book) -> Result<(), LibrisError> {
+    self.store.transaction(|store| {
+        let subject = book_subject(&book);
+        store.add_book(book)?;
+        store.add_event(Event::new(origin, Action::BookAdded, subject))
+    })
+}
+\end{lstlisting}
+
+`lend_book` becomes three writes in one transaction:
+
+\begin{lstlisting}
+let subject = format!(
+    "{} to {} (loan {loan_id})",
+    book_subject(&book),
+    member_subject(&member)
+);
+store.update_book(book)?;
+store.add_loan(loan)?;
+store.add_event(Event::new(origin, Action::BookLent, subject))?;
+Ok(loan_id)
+\end{lstlisting}
+
+\usetikzlibrary{backgrounds}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    minimum height=8mm,text width=28mm},
+  tx/.style={draw=accent,fill=accentsoft,rounded corners=3pt,line width=0.7pt},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted},
+  bad/.style={-{Stealth[length=1.8mm]},line width=0.6pt,color=red!70!black},
+  good/.style={-{Stealth[length=1.8mm]},line width=0.6pt,color=good}]
+  \node[box,fill=cmpsoft] (begin) at (0,0) {\texttt{BEGIN IMMEDIATE}\\ (write lock taken)};
+  \node[box,right=6mm of begin] (w1) {\texttt{update\_book}\\ book 1: Borrowed};
+  \node[box,right=4mm of w1] (w2) {\texttt{add\_loan}\\ loan 1};
+  \node[box,right=4mm of w2,draw=accent] (w3) {\texttt{add\_event}\\ \texttt{book.lent}, by kala};
+  \begin{scope}[on background layer]
+    \node[tx,fit=(w1)(w2)(w3),inner sep=4mm,label={[font=\sffamily\scriptsize\bfseries,
+      color=accentdark]above:one transaction}] (frame) {};
+  \end{scope}
+  \node[box,fill=goodsoft,draw=good,below=12mm of w2] (commit) {\texttt{COMMIT}\\ all three kept};
+  \node[box,fill=red!6,draw=red!70!black,below=12mm of w3] (rollback) {\texttt{ROLLBACK}\\ none kept, no event};
+  \draw[ar] (begin) -- (w1);
+  \draw[ar] (w1) -- (w2);
+  \draw[ar] (w2) -- (w3);
+  \draw[good] (w2.south) ++(0,-4mm) -- (commit.north) node[midway,left,color=good] {all succeed};
+  \draw[bad] (w3.south) ++(0,-4mm) -- (rollback.north) node[midway,right,color=red!70!black] {any fails};
+\end{tikzpicture}
+\end{center}
+
+\begin{why}
+The Unit of Work from Lesson 32 earns its keep here. Without one transaction around the change
+and its event, two lies become possible: a change with no event (the write succeeded, the log
+write failed), or an event for a change that never happened (the order reversed). A log that can
+lie is worse than no log, because people trust it.
+\end{why}
+
+Two helpers decide how a book and a member are named, so every line spells them the same way:
+
+\begin{lstlisting}
+/// How the audit log names a book: `book 7 "Dune"`. The title is copied in,
+/// so the line still reads correctly after the book is removed.
+fn book_subject(book: &Book) -> String {
+    format!("book {} {:?}", book.id(), book.title())
+}
+\end{lstlisting}
+
+And `change_book` (Lesson 18) now returns the changed book, so marking lost, marking damaged and
+repairing can name it in their event without a second read.
+
+A refused change records nothing, automatically: the domain rule fails before `add_event` runs,
+the closure returns `Err`, and the transaction rolls back whatever it had done.
+
+\subsection{Copying the log along}
+
+`copy_all` (Lesson 34) now carries events too, so `libris export` makes a backup with its
+history and `libris import` restores it:
+
+\begin{lstlisting}
+// Newest first from the store; added back oldest first, so the copy
+// keeps the order things happened in.
+let mut events = from.list_events(usize::MAX)?;
+events.reverse();
+\end{lstlisting}
+
+The \enquote{target must be empty} rule now includes the log: copying into a store that already
+has history would interleave two histories.
+
+\subsection{Threading the identity through every layer}
+
+The service needs an `Origin` with every write. Each door must work out who is calling and hand
+that down. This is the part that touched almost every file.
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    minimum height=9mm},
+  door/.style={box,fill=cmpsoft,text width=30mm},
+  lane/.style={box,text width=30mm},
+  core/.style={box,draw=accent,fill=accentsoft,text width=118mm},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted}]
+  % four lanes
+  \node[door] (web) at (0,0) {\textbf{Web / REST}\\ cookie or bearer token};
+  \node[door] (mh) at (40mm,0) {\textbf{MCP over HTTP}\\ bearer token};
+  \node[door] (cli) at (80mm,0) {\textbf{CLI}\\ \texttt{libris lend ...}};
+  \node[door] (st) at (120mm,0) {\textbf{MCP over stdio}\\ \texttt{libris mcp}};
+  \node[lane,below=6mm of web] (wa) {\texttt{require\_auth}\\ checks the credential};
+  \node[lane,below=6mm of mh] (ma) {\texttt{require\_auth\_for\_mcp}\\ checks the credential};
+  \node[lane,below=6mm of cli] (ca) {\texttt{main}: no credential\\ (you are at the machine)};
+  \node[lane,below=6mm of st] (sa) {no HTTP request\\ at all};
+  \node[lane,below=6mm of wa] (we) {\texttt{Actor} put in the\\ request extensions};
+  \node[lane,below=6mm of ma] (me) {\texttt{Actor} put in the\\ request extensions};
+  \node[lane,below=6mm of ca] (ce) {\texttt{Actor::CommandLine}};
+  \node[lane,below=6mm of sa] (se) {\texttt{Actor::LocalAgent}\\ (fallback)};
+  \node[lane,below=6mm of we] (wh) {handler:\\ \texttt{Extension<Actor>}};
+  \node[lane,below=6mm of me] (mt) {tool: \texttt{Extensions}\\ $\rightarrow$ HTTP \texttt{Parts}};
+  \node[lane,below=6mm of ce] (cx) {\texttt{execute(..., \&origin)}};
+  \node[lane,below=6mm of se] (sx) {tool: no \texttt{Parts}};
+  \node[core,below=8mm of $(wh.south)!0.5!(sx.south)$] (origin) {\texttt{Origin::new(actor, now)} $\rightarrow$
+    \texttt{LibraryService} write $\rightarrow$ transaction \{ change + \texttt{add\_event} \} $\rightarrow$
+    \texttt{libris.db}};
+  \foreach \a/\b in {web/wa,wa/we,we/wh,mh/ma,ma/me,me/mt,cli/ca,ca/ce,ce/cx,st/sa,sa/se,se/sx}
+    \draw[ar] (\a) -- (\b);
+  \foreach \n in {wh,mt,cx,sx}
+    \draw[ar] (\n.south) -- (\n.south |- origin.north);
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Door} & \textbf{Actor} & \textbf{In the log}\\
+\midrule
+Web UI, session cookie & \texttt{Actor::Librarian} & \texttt{kala}\\
+REST API, API token & \texttt{Actor::Token} & \texttt{kala (token "agent")}\\
+MCP over HTTP, API token & \texttt{Actor::Token} & \texttt{kala (token "agent")}\\
+Command line & \texttt{Actor::CommandLine} & \texttt{command line}\\
+MCP over stdio & \texttt{Actor::LocalAgent} & \texttt{local MCP agent}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{The command line}
+
+`main` builds the origin once, from the clock:
+
+\begin{lstlisting}
+let now = chrono::Local::now();
+// Someone at this machine's command line: the audit log says so.
+let origin = Origin::new(Actor::CommandLine, now.timestamp());
+commands::execute(&mut service, command, &origin, now.date_naive())
+\end{lstlisting}
+
+\subsubsection{The web API}
+
+The sign-in middleware already knew who was calling (Lesson 38's `access`). Now it also says so,
+by putting the actor on the request:
+
+\begin{lstlisting}
+let access = access(&auth, request.headers())?;
+if access.read_only && !request.method().is_safe() {
+    return Err(LibrisError::ReadOnlyToken.into());
+}
+// Handlers that change something read this, for the audit log.
+request.extensions_mut().insert(access.actor);
+Ok(next.run(request).await)
+\end{lstlisting}
+
+\term{Request extensions} are a type-keyed map that travels with one request: whoever inserts a
+value of type `Actor` can be found by whoever asks for type `Actor` later. A write handler asks
+with axum's `Extension` extractor:
+
+\begin{lstlisting}
+pub async fn mark_lost<S>(
+    State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
+    AppPath(id): AppPath<u32>,
+) -> Result<Json<BookDto>, ApiError>
+// ...
+    service.mark_book_lost(&origin(actor), BookId(id))?;
+\end{lstlisting}
+
+A handler cannot run without the actor: the middleware is the only way in, and it always inserts
+one. If someone added a write route outside the protected router, `Extension<Actor>` would be
+missing and axum would answer \texttt{500}, loudly, rather than writing an unattributed change.
+
+\subsubsection{MCP over HTTP and over stdio}
+
+Lesson 39 already passed a marker from the middleware to the tools; the actor travels the same
+way. The tools ask for rmcp's `Extensions`, which hold the HTTP request's `Parts`:
+
+\begin{lstlisting}
+fn origin(extensions: &Extensions) -> Origin {
+    let actor = extensions
+        .get::<Parts>()
+        .and_then(|parts| parts.extensions.get::<Actor>())
+        .cloned()
+        .unwrap_or(Actor::LocalAgent);
+    Origin::new(actor, chrono::Utc::now().timestamp())
+}
+
+async fn mark_book_lost(
+    &self,
+    Parameters(args): Parameters<BookRef>,
+    extensions: Extensions,
+) -> Result<Json<BookView>, String> {
+    let by = origin(&extensions);
+    self.change_book(args.book_id, |s, id| s.mark_book_lost(&by, id))
+}
+\end{lstlisting}
+
+Over stdio there is no HTTP request, so no `Parts`, so the actor is `LocalAgent`. That is the
+same trust boundary as before: whoever started `libris mcp` on this machine.
+
+\begin{note}[Why Extensions and not RequestContext]
+A tool could also take the whole `RequestContext`. But the MCP tests call tools directly, and a
+`RequestContext` needs a live connection to a client (a \enquote{peer}) to build. `Extensions`
+is a plain map: a test passes `Extensions::default()`, which means exactly \enquote{called as
+over stdio}. Choosing the smallest input that carries what you need keeps code testable.
+\end{note}
+
+\subsection{Reading the log}
+
+There are four ways to read it, one per door:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Where} & \textbf{What it gives}\\
+\midrule
+\texttt{libris activity [--limit N]} & One line per change, local time:
+  \texttt{2026-12-12 20:38  kala  book.lent  book 1 "Dune" to ...}\\
+\texttt{GET /api/events?limit=N} & JSON, newest first; \texttt{limit} defaults to 20 and is
+  clamped to 1--200; \texttt{at} is RFC 3339 in UTC, such as \texttt{2026-12-12T09:30:00Z}.\\
+MCP tool \texttt{recent\_activity} & The 14th tool, read-only, so a read-only token sees it too
+  (now six read-only tools). For questions like \enquote{who marked this book lost?}.\\
+Dashboard & A \enquote{Recent activity} card with the last eight changes.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The dashboard card uses a new `useEvents(8)` query. It needs no refresh code of its own: since
+Lesson 23 every successful write invalidates every cached query, so the card updates by itself
+after any change in the UI. Two small pure helpers in `web/src/lib/activity.ts` turn an event
+into a sentence, \enquote{kala lent book 1 "Dune" ... 5 min ago}:
+
+\begin{lstlisting}[language=TypeScript]
+/** What each action reads as after the actor: "alice lent ...". */
+const VERBS: Record<string, string> = {
+  'book.added': 'added',
+  'book.lost': 'marked lost',
+  'book.lent': 'lent',
+  // ...
+}
+
+export function verb(action: string): string {
+  return VERBS[action] ?? action
+}
+\end{lstlisting}
+
+An action the UI does not know yet is shown as it is, so an older UI against a newer server
+degrades to \texttt{book.teleported} rather than an empty line. The shared `Card` component's
+\enquote{View all} link became optional, because the log has no page of its own yet.
+
+\subsection{Design trade-offs}
+
+\begin{itemize}
+  \item \textbf{A parameter on every write.} It is explicit and the compiler finds every call
+    site. Two alternatives were rejected. A mutable \enquote{current actor} field on the shared
+    service would leak between requests: the service sits behind one `Mutex`, and a handler that
+    forgot to set it would sign its change with the previous caller's name. A default actor
+    (\enquote{unknown}) would compile everywhere and silently hide missing attribution.
+  \item \textbf{Append-only, not tamper-proof.} No code path edits or deletes an event, but anyone
+    with the database file can still run \texttt{DELETE FROM events}. Making tampering
+    \emph{detectable} needs a hash chain (each event stores the hash of the previous one) or
+    sending events to a system the server cannot write back to. See the exercise.
+  \item \textbf{Who did what is personal data.} The log names people and what they did. A real
+    deployment needs a retention rule (how long lines are kept) and limits on who may read it.
+    Today any signed-in librarian can.
+\end{itemize}
+
+\begin{without}
+Without the log, \enquote{who marked Dune lost?} has no answer. Without the shared transaction,
+the log can claim changes that never happened or miss ones that did. Without threading the actor
+from the door, every line would say \enquote{server}, which is true of every change and so tells
+you nothing.
+\end{without}
+
+\begin{compare}
+Django apps often get this from a package (such as django-simple-history) that hooks into model
+saves and reads the user from a thread-local request. That works because Django handles one
+request per thread at a time. In an async Rust server, many requests share one thread, so a
+thread-local \enquote{current user} would mix them up. Passing the identity explicitly, and
+carrying it in request extensions, is the async-safe version of the same idea.
+\end{compare}
+
+\subsection{How it is tested}
+
+The refactor touched about 150 call sites. Most were edited mechanically: a small script added
+`&by()` to every service call in the tests (`by()` returns a fixed `Origin`), and
+`Extensions::default()` to every direct tool call. The compiler then listed every call that was
+still missing an argument, so nothing could be forgotten. That is the payoff of the explicit
+parameter: the type checker is the checklist.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Level} & \textbf{What it proves}\\
+\midrule
+Domain unit tests & Actors read naturally (\texttt{alice (token "ci")}); every action name
+  round-trips through its stored text; an event takes who and when from its origin.\\
+Service tests & Every write records who, what and when, in order, with the exact subject text
+  (\texttt{book 1 "Dune" to member 1 "Alice" (loan 1)}); a refused change records nothing; a
+  failed write (\texttt{FailingStore} breaking \texttt{add\_loan}) leaves neither the change nor
+  its event.\\
+Contract tests ($\times$3 stores) & Events are listed newest first up to a limit; a failed
+  transaction undoes its events too.\\
+Transfer round trip & In memory $\rightarrow$ SQLite $\rightarrow$ JSON $\rightarrow$ in memory now
+  compares the events as well.\\
+Web tests & One change by session cookie, one by token over REST, one by token over MCP: the log
+  names each correctly, newest first, with UTC times; \texttt{GET /api/events} needs a sign-in.\\
+MCP test & \texttt{recent\_activity} lists changes newest first; a tool called directly (as over
+  stdio) is recorded as \texttt{local MCP agent}.\\
+CLI process test & \texttt{libris activity} prints two lines, newest first, each naming
+  \texttt{command line}.\\
+Import/export test & \texttt{events.json} survives the round trip byte for byte.\\
+Front-end tests & The card lists who did what, newest first, with \enquote{5 min ago} and
+  \enquote{2 h ago}; an empty log says \enquote{No changes yet.}; \texttt{verb} and
+  \texttt{timeAgo} have unit tests of their own.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The service test that pins the whole behaviour:
+
+\begin{lstlisting}
+#[test]
+fn a_failed_write_leaves_neither_the_change_nor_its_event() {
+    let mut s = failing_service();
+    let before = s.recent_events(100).unwrap().len();
+    s.store.fail_on = Some(FailOn::AddLoan);
+    assert!(s.lend_book(&by(), BookId(1), MemberId(1), date(2026, 1, 1)).is_err());
+    assert_eq!(s.recent_events(100).unwrap().len(), before);
+}
+\end{lstlisting}
+
+After the lesson the counts are 203 library tests, 109 binary tests, 3 + 2 + 9 integration tests,
+1 doc test and 83 front-end tests.
+
+The end-to-end run started a real server and made one change through each door: two additions
+from the CLI, a loan through the web API with a session cookie, a return through the REST API
+with a token, and a damage report through MCP over HTTP with the same token. Then it read the
+log back through \texttt{GET /api/events} and through \texttt{libris activity}. Both showed the
+five lines in the table at the start of this lesson.
+
+\begin{exercise}
+Make the log tamper-evident. Add a \texttt{hash} column (migration 6): each event stores
+SHA-256 of the previous event's hash plus its own fields. Then add
+\texttt{libris activity --verify}, which walks the chain from the oldest event and reports the
+first line whose hash does not match. Delete a row with \texttt{sqlite3} and watch
+\texttt{--verify} find the gap. What can an attacker who controls the database file still do,
+and what would stop that? (Hint: send each new hash somewhere they cannot write.)
+\end{exercise}
+
+% ============================================================================
 \section{What comes next}
 
-The rest of the plan turns accounts into a server that is safe to put online, then puts it there.
+The rest of the plan puts the server online: a container, a first deployment, then operations.
 
 \begin{center}
 \small
@@ -1622,9 +2772,6 @@ The rest of the plan turns accounts into a server that is safe to put online, th
 \toprule
 \textbf{Lesson} & \textbf{Topic} & \textbf{What it adds}\\
 \midrule
-39 & MCP over HTTP & The same MCP server, reachable over streamable HTTP behind token
-  authentication.\\
-40 & Audit log & Who did what and when, written in the same transaction as the change.\\
 41 & Container & A multi-stage Dockerfile: build the UI, build the binary, run as non-root.\\
 42 & First deploy & Fly.io with a persistent volume for the database, health checks and HTTPS.\\
 43 & Operations & Deploy on tag from CI, backups with \texttt{VACUUM INTO}, logs and a security

@@ -1,3 +1,4 @@
+\usetikzlibrary{fit}
 \chapter{Safer data: transactions and SQLite}
 
 By v1.3 Libris had three front doors (CLI, web UI and API, MCP) over one service, stored in three
@@ -77,6 +78,26 @@ against \emph{rule} failures, not storage failures. The fix is a \term{transacti
 writes that is kept together or thrown away together. The design pattern is called
 \term{Unit of Work}: collect the changes of one use case and commit them as one unit.
 
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  st/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=26mm,minimum height=9mm},
+  ok/.style={st,draw=good,fill=goodsoft},
+  bad/.style={st,draw=warn,fill=warnsoft},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[st] (u) {\texttt{update\_book}\\book is now Borrowed};
+  \node[st,right=8mm of u] (a) {\texttt{add\_loan}\\the new loan};
+  \node[ok,right=14mm of a,yshift=7mm] (c) {\textbf{commit}\\both writes kept};
+  \node[bad,right=14mm of a,yshift=-7mm] (r) {\textbf{roll back}\\both writes undone};
+  \draw[ar] (u) -- (a);
+  \draw[ar] (a.east) -- node[above,sloped,font=\tiny\sffamily]{Ok} (c.west);
+  \draw[ar] (a.east) -- node[below,sloped,font=\tiny\sffamily]{Err} (r.west);
+  \node[draw=accent,dashed,rounded corners=3pt,fit=(u)(a),inner sep=4mm,label={[font=\scriptsize\sffamily\color{accent}]above:\texttt{store.transaction(|store| \{ ... \})}}] {};
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: the Unit of Work. Everything inside the dashed boundary is kept together or thrown away together; there is no state where only the book changed.\par}
+\end{minipage}\par\smallskip
+
 \subsection{One store instead of three repositories}
 A transaction must cover books, members and loans, so they have to become one object. But if one
 type implements three traits that all have an `add` method, `store.add(x)` is ambiguous, and Rust
@@ -106,6 +127,30 @@ pub trait Store: BookRepository + MemberRepository + LoanRepository {
   \item The generic `T` lets the transaction hand back whatever the work returns: `lend_book` gets
     its `LoanId` back through it.
 \end{itemize}
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  tr/.style={draw=accent,fill=accentsoft,rounded corners=2pt,align=center,text width=26mm,minimum height=8mm},
+  im/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=26mm,minimum height=8mm},
+  us/.style={draw=cmp,fill=cmpsoft,rounded corners=2pt,align=center,text width=34mm,minimum height=8mm},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted},
+  impl/.style={-{Stealth[length=2mm,open]},line width=0.6pt,color=muted,dashed}]
+  \node[tr] (b) {\texttt{BookRepository}};
+  \node[tr,right=5mm of b] (m) {\texttt{MemberRepository}};
+  \node[tr,right=5mm of m] (l) {\texttt{LoanRepository}};
+  \node[tr,below=10mm of m,text width=40mm] (st) {\texttt{Store}\\all three, plus \texttt{transaction}};
+  \node[im,below=12mm of st] (js) {\texttt{JsonStore}};
+  \node[im,left=5mm of js] (mem) {\texttt{InMemoryStore}};
+  \node[im,right=5mm of js] (sq) {\texttt{SqliteStore}};
+  \node[us,left=12mm of st] (svc) {\texttt{LibraryService<S: Store>}\\knows only the trait};
+  \draw[ar] (st) -- (b); \draw[ar] (st) -- (m); \draw[ar] (st) -- (l);
+  \draw[impl] (mem) -- (st); \draw[impl] (js) -- (st); \draw[impl] (sq) -- (st);
+  \draw[ar] (svc) -- node[above,font=\tiny\sffamily]{uses} (st);
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: \texttt{Store} is a supertrait: implementing it means implementing all three repositories. The service depends on the trait, never on a concrete store.\par}
+\end{minipage}\par\smallskip
 
 \begin{compare}
 In Python you would write `with store.transaction():` and let the context manager commit or roll
@@ -320,6 +365,30 @@ for (version, sql) in (1u32..).zip(MIGRATIONS).skip_while(|(v, _)| *v <= current
 tx.commit().map_err(storage)
 \end{lstlisting}
 
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  v/.style={circle,draw=accent,fill=accentsoft,minimum size=8mm,inner sep=0pt,font=\sffamily\small\bfseries},
+  mig/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=28mm,minimum height=10mm},
+  later/.style={mig,draw=cmp,fill=cmpsoft},
+  ar/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+  \node[v] (v0) {0};
+  \node[mig,right=3mm of v0] (s1) {step 1\\books, members, loans};
+  \node[v,right=3mm of s1] (v1) {1};
+  \node[later,right=3mm of v1] (s2) {step 2\\users (L.~35)};
+  \node[v,right=3mm of s2] (v2) {2};
+  \node[later,below=6mm of s2] (s3) {step 3\\sessions (L.~36)};
+  \node[v,left=3mm of s3] (v3) {3};
+  \node[later,left=3mm of v3] (s4) {step 4\\api\_tokens (L.~38)};
+  \node[v,left=3mm of s4] (v4) {4};
+  \draw[ar] (v0) -- (s1); \draw[ar] (s1) -- (v1); \draw[ar] (v1) -- (s2); \draw[ar] (s2) -- (v2);
+  \draw[ar] (v2) |- (s3); \draw[ar] (s3) -- (v3); \draw[ar] (v3) -- (s4); \draw[ar] (s4) -- (v4);
+  \node[font=\scriptsize\sffamily,color=muted,below=1mm of v4,align=center] {and step 5,\\events (L.~40)};
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: \texttt{user\_version} climbs one released step at a time. A database at version 2 runs only steps 3 onwards, in one transaction; nothing already run is ever edited.\par}
+\end{minipage}\par\smallskip
+
 A failed upgrade leaves the old schema untouched, and a database \emph{newer} than the program is
 refused with a clear message instead of being misread. This is what Django or Alembic migrations
 do, minus the framework, so the whole idea fits on a page.
@@ -430,6 +499,45 @@ The JSON factory returns the `TempDir` alongside the store and the test keeps it
 folder is not deleted mid-test. A failure names the rule and the store, for example
 \texttt{repository::contract::sqlite::loans\_outlive\_a\_removed\_book}.
 
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  head/.style={draw=accent,fill=accentsoft,rounded corners=2pt,minimum width=15mm,minimum height=6mm},
+  rulename/.style={anchor=east,xshift=40mm},
+  cell/.style={draw=good,fill=goodsoft,rounded corners=2pt,minimum width=15mm,minimum height=5mm}]
+  \node[head] at (6.3,0) {\texttt{in\_memory}};
+  \node[head] at (8.0,0) {\texttt{json}};
+  \node[head] at (9.7,0) {\texttt{sqlite}};
+  \node[rulename] at (0,-0.62) {\texttt{added\_values\_can\_be\_read\_back}};
+  \node[cell] at (6.3,-0.62) {test};
+  \node[cell] at (8.0,-0.62) {test};
+  \node[cell] at (9.7,-0.62) {test};
+
+  \node[rulename] at (0,-1.24) {\texttt{a\_used\_id\_is\_a\_duplicate}};
+  \node[cell] at (6.3,-1.24) {test};
+  \node[cell] at (8.0,-1.24) {test};
+  \node[cell] at (9.7,-1.24) {test};
+
+  \node[rulename] at (0,-1.86) {\texttt{loans\_outlive\_a\_removed\_book}};
+  \node[cell] at (6.3,-1.86) {test};
+  \node[cell] at (8.0,-1.86) {test};
+  \node[cell] at (9.7,-1.86) {test};
+
+  \node[rulename] at (0,-2.48) {\texttt{text\_is\_stored\_exactly}};
+  \node[cell] at (6.3,-2.48) {test};
+  \node[cell] at (8.0,-2.48) {test};
+  \node[cell] at (9.7,-2.48) {test};
+
+  \node[rulename] at (0,-3.10) {\texttt{a\_failed\_transaction\_undoes\_every\_write}};
+  \node[cell] at (6.3,-3.10) {test};
+  \node[cell] at (8.0,-3.10) {test};
+  \node[cell] at (9.7,-3.10) {test};
+  \node[font=\scriptsize\sffamily,color=muted] at (6.3,-3.85) {\dots{} 13 rules in Lesson 33 (Lesson 40 adds two for events)};
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: each rule is written once, as a generic function; the macro turns every rule into one test per store, a 13 by 3 grid of real tests.\par}
+\end{minipage}\par\smallskip
+
 \begin{why}
 This is the Liskov Substitution Principle made executable. If a store passes the 13 rules, the
 service can use it without knowing which store it is. A fourth store (Postgres, say) gets all 13
@@ -507,13 +615,32 @@ without breaking it?
 \subsubsection{The problem without protection}
 The JSON store read the whole file into memory, changed the copy, then rewrote the whole file:
 
-\begin{lstlisting}[style=plain,language={}]
-time  serve (process A)                    CLI (process B)
- 1    reads books.json: {Dune, Emma}
- 2                                         reads books.json: {Dune, Emma}
- 3                                         adds Sapiens, writes {Dune, Emma, Sapiens}
- 4    adds Hobbit, writes {Dune, Emma, Hobbit}      <- Sapiens is GONE
-\end{lstlisting}
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  lane/.style={font=\sffamily\small\bfseries},
+  ev/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=58mm,minimum height=6mm,inner sep=2pt},
+  bad/.style={ev,draw=warn,fill=warnsoft},
+  good/.style={ev,draw=good,fill=goodsoft},
+  wait/.style={ev,draw=cmp,fill=cmpsoft,dashed},
+  t/.style={font=\sffamily\scriptsize\color{muted}}]
+  \node[lane] at (3.6,0) {serve (process A)};
+  \node[lane] at (10.2,0) {CLI (process B)};
+  \draw[-{Stealth[length=2mm]},color=muted,line width=0.6pt] (0,-0.5) -- (0,-3.50) node[below,t]{time};
+  \node[t] at (0.35,-0.85) {1};
+  \node[ev] at (3.6,-0.85) {reads \texttt{books.json}: Dune, Emma};
+  \node[t] at (0.35,-1.60) {2};
+  \node[ev] at (10.2,-1.60) {reads \texttt{books.json}: Dune, Emma};
+  \node[t] at (0.35,-2.35) {3};
+  \node[ev] at (10.2,-2.35) {adds Sapiens, writes Dune, Emma, Sapiens};
+  \node[t] at (0.35,-3.10) {4};
+  \node[bad] at (3.6,-3.10) {adds Hobbit, writes Dune, Emma, Hobbit: \textbf{Sapiens is gone}};
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: a lost update. Each process rewrites the whole file from its own copy, so the later write silently erases the earlier one.\par}
+\end{minipage}\par\smallskip
+
 
 This is a \term{lost update}. Nobody gets an error: B printed \enquote{added Sapiens}, and Sapiens
 silently vanished. And A's copy is \term{stale}: after step 3 the web UI still shows two books until
@@ -534,6 +661,7 @@ journal), so during a write the file is half old and half new and readers must b
 \term{WAL} mode (write-ahead log), writers never touch `libris.db`; they append their changes to a
 side file:
 
+\par\noindent\begin{minipage}{\linewidth}
 \begin{center}
 \begin{tikzpicture}[font=\sffamily\small,
   f/.style={draw=rule,fill=white,rounded corners=2pt,minimum height=8mm,inner xsep=6pt},
@@ -548,6 +676,7 @@ side file:
   \draw[-{Stealth[length=2mm]},color=accent] ($(t2.south east)+(0,-4mm)$) -- node[below,font=\sffamily\scriptsize]{a reader's snapshot ends here} ($(t1.south west)+(0,-4mm)$);
 \end{tikzpicture}
 \end{center}
+\end{minipage}\par\smallskip
 
 A reader notes \enquote{the log ends at transaction 42} and reads `libris.db` plus the log up to
 42: a \term{snapshot}. A writer appending 43 meanwhile does not disturb it. Now and then (and on a
@@ -582,27 +711,64 @@ process silently; with one, they fail with a clear error.
 `lend_book` reads the book, checks the rules, then writes. With a plain \texttt{BEGIN} (SQLite calls
 it deferred), the write lock is taken only at the first write:
 
-\begin{lstlisting}[style=plain,language={}]
-time  process A (lend to Alice)        process B (lend to Bob)
- 1    BEGIN, reads book: Available
- 2                                     BEGIN, reads book: Available
- 3    takes write lock, writes, COMMIT
- 4                                     tries to write, but decided from data
-                                       older than A's commit: SQLITE_BUSY
-\end{lstlisting}
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  lane/.style={font=\sffamily\small\bfseries},
+  ev/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=58mm,minimum height=6mm,inner sep=2pt},
+  bad/.style={ev,draw=warn,fill=warnsoft},
+  good/.style={ev,draw=good,fill=goodsoft},
+  wait/.style={ev,draw=cmp,fill=cmpsoft,dashed},
+  t/.style={font=\sffamily\scriptsize\color{muted}}]
+  \node[lane] at (3.6,0) {process A (lend to Alice)};
+  \node[lane] at (10.2,0) {process B (lend to Bob)};
+  \draw[-{Stealth[length=2mm]},color=muted,line width=0.6pt] (0,-0.5) -- (0,-3.50) node[below,t]{time};
+  \node[t] at (0.35,-0.85) {1};
+  \node[ev] at (3.6,-0.85) {\texttt{BEGIN}, reads book: Available};
+  \node[t] at (0.35,-1.60) {2};
+  \node[ev] at (10.2,-1.60) {\texttt{BEGIN}, reads book: Available};
+  \node[t] at (0.35,-2.35) {3};
+  \node[ev] at (3.6,-2.35) {takes the write lock, writes, \texttt{COMMIT}};
+  \node[t] at (0.35,-3.10) {4};
+  \node[bad] at (10.2,-3.10) {tries to write from outdated data: \texttt{SQLITE\_BUSY}};
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: a deferred \texttt{BEGIN}. Both decide from the same read; SQLite stops the second write, but with a storage error that waiting cannot fix.\par}
+
+
 
 SQLite refuses B, so there is no double lend, but B gets a confusing \enquote{database is locked},
 and waiting does not help: its view is outdated. With \texttt{BEGIN IMMEDIATE} the write lock is
 taken at the start, before reading:
 
-\begin{lstlisting}[style=plain,language={}]
-time  process A                               process B
- 1    BEGIN IMMEDIATE (gets lock), reads: Available
- 2                                            BEGIN IMMEDIATE: waits (busy_timeout)
- 3    writes, COMMIT (releases the lock)
- 4                                            gets the lock, reads: Borrowed
- 5                                            domain rule: "book is already borrowed"
-\end{lstlisting}
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  lane/.style={font=\sffamily\small\bfseries},
+  ev/.style={draw=rule,fill=white,rounded corners=2pt,align=center,text width=58mm,minimum height=6mm,inner sep=2pt},
+  bad/.style={ev,draw=warn,fill=warnsoft},
+  good/.style={ev,draw=good,fill=goodsoft},
+  wait/.style={ev,draw=cmp,fill=cmpsoft,dashed},
+  t/.style={font=\sffamily\scriptsize\color{muted}}]
+  \node[lane] at (3.6,0) {process A};
+  \node[lane] at (10.2,0) {process B};
+  \draw[-{Stealth[length=2mm]},color=muted,line width=0.6pt] (0,-0.5) -- (0,-4.25) node[below,t]{time};
+  \node[t] at (0.35,-0.85) {1};
+  \node[ev] at (3.6,-0.85) {\texttt{BEGIN IMMEDIATE} (gets the lock), reads: Available};
+  \node[t] at (0.35,-1.60) {2};
+  \node[wait] at (10.2,-1.60) {\texttt{BEGIN IMMEDIATE}: waits (\texttt{busy\_timeout})};
+  \node[t] at (0.35,-2.35) {3};
+  \node[ev] at (3.6,-2.35) {writes, \texttt{COMMIT} (releases the lock)};
+  \node[t] at (0.35,-3.10) {4};
+  \node[ev] at (10.2,-3.10) {gets the lock, reads: Borrowed};
+  \node[t] at (0.35,-3.85) {5};
+  \node[good] at (10.2,-3.85) {domain rule: \enquote{book is already borrowed}};
+\end{tikzpicture}
+\end{center}
+{\centering\small\sffamily\color{muted} Figure: \texttt{BEGIN IMMEDIATE}. B takes its turn after A and decides from current data, so it gets the real, human reason.\par}
+\end{minipage}\par\smallskip
+
 
 {\sloppy B now gets the correct, human error from the domain rules. The test
 `only_one_of_two_racing_lends_wins` starts two real processes that lend the same book at the same

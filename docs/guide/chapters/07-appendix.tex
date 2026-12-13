@@ -15,13 +15,13 @@ At the time of writing, `cargo test` and the front-end checks run these suites:
 \toprule
 \textbf{Suite} & \textbf{Tests} & \textbf{What it covers}\\
 \midrule
-Library unit tests & 191 & Domain rules, stores, contract suites, services\\
-Binary unit tests & 102 & CLI parsing, HTTP API, sign-in, tokens, MCP tools\\
+Library unit tests & 203 & Domain rules, stores, contract suites, services, the audit log\\
+Binary unit tests & 109 & CLI parsing, HTTP API, sign-in, tokens, MCP tools, the events endpoint\\
 \texttt{tests/library\_flow.rs} & 3 & Whole flows through the public API\\
 \texttt{tests/persistence.rs} & 2 & Data survives restarts, JSON and SQLite\\
-\texttt{tests/processes.rs} & 8 & Real \texttt{libris} processes side by side\\
+\texttt{tests/processes.rs} & 9 & Real \texttt{libris} processes side by side\\
 Doc tests & 1 & The \texttt{lend\_book} example compiles and runs\\
-Front end (Vitest) & 77 & Pure helpers, pages, dialogs, the API client\\
+Front end (Vitest) & 83 & Pure helpers, pages, dialogs, the API client\\
 \bottomrule
 \end{tabularx}
 \end{center}
