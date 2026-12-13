@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::book::{Book, BookId, BookStatus};
 use crate::domain::error::LibrisError;
+use crate::domain::event::{Action, Event};
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 
@@ -171,6 +172,42 @@ impl TryFrom<LoanRecord> for Loan {
             loan.mark_returned(returned)?;
         }
         Ok(loan)
+    }
+}
+
+/// One audit-log event, as stored. The action is its name, `book.lent`.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct EventRecord {
+    pub(super) at: i64,
+    pub(super) actor: String,
+    pub(super) action: String,
+    pub(super) subject: String,
+}
+
+impl From<&Event> for EventRecord {
+    fn from(event: &Event) -> Self {
+        Self {
+            at: event.at(),
+            actor: event.actor().to_string(),
+            action: event.action().as_str().to_string(),
+            subject: event.subject().to_string(),
+        }
+    }
+}
+
+impl TryFrom<EventRecord> for Event {
+    type Error = LibrisError;
+
+    fn try_from(record: EventRecord) -> Result<Self, LibrisError> {
+        let action = Action::parse(&record.action).ok_or_else(|| {
+            LibrisError::Storage(format!("unknown event action {:?}", record.action))
+        })?;
+        Ok(Event::stored(
+            record.at,
+            record.actor,
+            action,
+            record.subject,
+        ))
     }
 }
 

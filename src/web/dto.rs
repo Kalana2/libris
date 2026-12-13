@@ -4,6 +4,7 @@
 
 use chrono::NaiveDate;
 use libris::domain::book::{Book, BookStatus};
+use libris::domain::event::Event;
 use libris::domain::loan::Loan;
 use libris::domain::member::Member;
 use serde::Serialize;
@@ -98,6 +99,30 @@ impl OverdueDto {
         Self {
             loan: LoanDto::from(loan),
             days_overdue,
+        }
+    }
+}
+
+/// One line of the audit log. `at` is an RFC 3339 time in UTC, such as
+/// `"2026-12-12T09:30:00Z"`; `action` is a stable name such as `book.lent`.
+#[derive(Debug, Serialize)]
+pub struct EventDto {
+    at: String,
+    actor: String,
+    action: &'static str,
+    subject: String,
+}
+
+impl From<&Event> for EventDto {
+    fn from(event: &Event) -> Self {
+        let at = chrono::DateTime::from_timestamp(event.at(), 0)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_default();
+        Self {
+            at,
+            actor: event.actor().to_string(),
+            action: event.action().as_str(),
+            subject: event.subject().to_string(),
         }
     }
 }

@@ -10,11 +10,15 @@
 
 use chrono::NaiveDate;
 
-use super::Store;
+use super::{SessionRepository, Store, TokenRepository, UserRepository};
 use crate::domain::book::{Book, BookId, BookStatus};
 use crate::domain::error::LibrisError;
+use crate::domain::event::{Action, Actor, Event, Origin};
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::session::Session;
+use crate::domain::token::ApiToken;
+use crate::domain::user::{User, Username};
 
 fn book(id: u32) -> Book {
     Book::builder()
@@ -267,6 +271,45 @@ fn a_failed_inner_transaction_keeps_the_outer_writes<S: Store>(mut store: S) {
     assert_eq!(book_ids(&store), vec![1, 3]);
 }
 
+fn event(at: i64, action: Action) -> Event {
+    Event::new(
+        &Origin::new(Actor::CommandLine, at),
+        action,
+        format!("book {at}"),
+    )
+}
+
+fn events_are_listed_newest_first_up_to_a_limit<S: Store>(mut store: S) {
+    assert!(store.list_events(10).unwrap().is_empty());
+    for at in 1..=3 {
+        store.add_event(event(at, Action::BookAdded)).unwrap();
+    }
+    let times: Vec<i64> = store
+        .list_events(2)
+        .unwrap()
+        .iter()
+        .map(|e| e.at())
+        .collect();
+    assert_eq!(times, vec![3, 2]);
+    assert_eq!(
+        store.list_events(10).unwrap()[0],
+        event(3, Action::BookAdded)
+    );
+}
+
+fn a_failed_transaction_undoes_its_events_too<S: Store>(mut store: S) {
+    store.add_event(event(1, Action::BookAdded)).unwrap();
+    let result: Result<(), LibrisError> = store.transaction(|s| {
+        s.add_event(event(2, Action::BookLost))?;
+        Err(LibrisError::BookLost)
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        store.list_events(10).unwrap(),
+        vec![event(1, Action::BookAdded)]
+    );
+}
+
 fn the_store_works_after_a_failed_transaction<S: Store>(mut store: S) {
     let failed: Result<(), LibrisError> = store.transaction(|s| {
         s.add_book(book(1))?;
@@ -297,7 +340,9 @@ macro_rules! contract_tests {
             a_failed_transaction_undoes_every_write,
             a_successful_transaction_keeps_every_write,
             a_failed_inner_transaction_keeps_the_outer_writes,
-            the_store_works_after_a_failed_transaction
+            the_store_works_after_a_failed_transaction,
+            events_are_listed_newest_first_up_to_a_limit,
+            a_failed_transaction_undoes_its_events_too
         );
     };
     (@each $store:ident, $open:expr, $($test:ident),+) => {
@@ -331,3 +376,205 @@ contract_tests!(
         ()
     )
 );
+
+// ---------------------------------------------------------------------------
+// The account contract, for stores that implement `UserRepository`.
+// ---------------------------------------------------------------------------
+
+fn name(text: &str) -> Username {
+    Username::new(text).unwrap()
+}
+
+fn user(text: &str) -> User {
+    User::new(name(text), format!("$argon2id$v=19$fake-hash-of-{text}"))
+}
+
+fn users_can_be_added_read_and_listed_by_name<U: UserRepository>(mut users: U) {
+    users.add_user(user("carol")).unwrap();
+    users.add_user(user("alice")).unwrap();
+    assert_eq!(users.get_user(&name("alice")).unwrap(), user("alice"));
+    let names: Vec<String> = users
+        .list_users()
+        .unwrap()
+        .iter()
+        .map(|u| u.name().to_string())
+        .collect();
+    assert_eq!(names, vec!["alice", "carol"]);
+}
+
+fn a_taken_username_is_a_duplicate<U: UserRepository>(mut users: U) {
+    users.add_user(user("alice")).unwrap();
+    assert_eq!(
+        users.add_user(user("alice")),
+        Err(LibrisError::DuplicateUser(name("alice")))
+    );
+}
+
+fn unknown_users_are_not_found<U: UserRepository>(mut users: U) {
+    let missing = Err(LibrisError::UserNotFound(name("nobody")));
+    assert_eq!(users.get_user(&name("nobody")), missing);
+    assert_eq!(users.remove_user(&name("nobody")), missing);
+}
+
+fn a_removed_user_is_gone<U: UserRepository>(mut users: U) {
+    users.add_user(user("alice")).unwrap();
+    assert_eq!(users.remove_user(&name("alice")).unwrap(), user("alice"));
+    assert!(users.list_users().unwrap().is_empty());
+}
+
+fn session(hash_digit: char, user_name: &str, expires_at: i64) -> Session {
+    Session::new(
+        hash_digit.to_string().repeat(64),
+        name(user_name),
+        expires_at,
+    )
+}
+
+fn sessions_are_found_by_their_token_hash<U: SessionRepository>(mut sessions: U) {
+    sessions.add_session(session('a', "alice", 100)).unwrap();
+    let hash = "a".repeat(64);
+    assert_eq!(
+        sessions.get_session(&hash).unwrap(),
+        Some(session('a', "alice", 100))
+    );
+    assert_eq!(sessions.get_session(&"b".repeat(64)).unwrap(), None);
+    sessions.remove_session(&hash).unwrap();
+    assert_eq!(sessions.get_session(&hash).unwrap(), None);
+    // Removing it again is fine: signing out twice is not an error.
+    assert_eq!(sessions.remove_session(&hash), Ok(()));
+}
+
+fn sessions_can_be_removed_per_user_and_when_expired<U: SessionRepository>(mut sessions: U) {
+    sessions.add_session(session('a', "alice", 100)).unwrap();
+    sessions.add_session(session('b', "alice", 300)).unwrap();
+    sessions.add_session(session('c', "carol", 300)).unwrap();
+    sessions.add_session(session('d', "carol", 200)).unwrap();
+
+    sessions.remove_expired_sessions(200).unwrap(); // a (100) and d (200) are expired
+    assert_eq!(sessions.get_session(&"a".repeat(64)).unwrap(), None);
+    assert_eq!(sessions.get_session(&"d".repeat(64)).unwrap(), None);
+
+    sessions.remove_sessions_of(&name("alice")).unwrap();
+    assert_eq!(sessions.get_session(&"b".repeat(64)).unwrap(), None);
+    assert!(sessions.get_session(&"c".repeat(64)).unwrap().is_some());
+}
+
+fn api_token(hash_digit: char, user_name: &str, token_name: &str) -> ApiToken {
+    ApiToken::new(
+        hash_digit.to_string().repeat(64),
+        name(user_name),
+        token_name,
+        false,
+        7,
+    )
+    .unwrap()
+}
+
+fn tokens_are_found_by_hash_and_listed_by_user_then_name<U: TokenRepository>(mut tokens: U) {
+    tokens.add_token(api_token('a', "carol", "ci")).unwrap();
+    tokens.add_token(api_token('b', "alice", "zeta")).unwrap();
+    tokens.add_token(api_token('c', "alice", "alpha")).unwrap();
+    assert_eq!(
+        tokens.get_token(&"b".repeat(64)).unwrap(),
+        Some(api_token('b', "alice", "zeta"))
+    );
+    assert_eq!(tokens.get_token(&"f".repeat(64)).unwrap(), None);
+    let order: Vec<(String, String)> = tokens
+        .list_tokens()
+        .unwrap()
+        .iter()
+        .map(|t| (t.user().to_string(), t.name().to_string()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("alice".into(), "alpha".into()),
+            ("alice".into(), "zeta".into()),
+            ("carol".into(), "ci".into())
+        ]
+    );
+}
+
+fn token_names_are_unique_per_user<U: TokenRepository>(mut tokens: U) {
+    tokens.add_token(api_token('a', "alice", "ci")).unwrap();
+    assert_eq!(
+        tokens.add_token(api_token('b', "alice", "ci")),
+        Err(LibrisError::DuplicateToken(name("alice"), "ci".into()))
+    );
+    assert!(tokens.add_token(api_token('c', "carol", "ci")).is_ok());
+}
+
+fn tokens_are_revoked_by_name_or_by_user<U: TokenRepository>(mut tokens: U) {
+    tokens.add_token(api_token('a', "alice", "ci")).unwrap();
+    tokens.add_token(api_token('b', "alice", "backup")).unwrap();
+    tokens.add_token(api_token('c', "carol", "ci")).unwrap();
+    assert_eq!(
+        tokens.remove_token(&name("alice"), "ci").unwrap(),
+        api_token('a', "alice", "ci")
+    );
+    assert_eq!(
+        tokens.remove_token(&name("alice"), "ci"),
+        Err(LibrisError::TokenNotFound(name("alice"), "ci".into()))
+    );
+    tokens.remove_tokens_of(&name("alice")).unwrap();
+    assert_eq!(
+        tokens.list_tokens().unwrap(),
+        vec![api_token('c', "carol", "ci")]
+    );
+}
+
+macro_rules! user_contract_tests {
+    ($store:ident, $open:expr) => {
+        mod $store {
+            #[test]
+            fn users_can_be_added_read_and_listed_by_name() {
+                super::users_can_be_added_read_and_listed_by_name($open);
+            }
+            #[test]
+            fn a_taken_username_is_a_duplicate() {
+                super::a_taken_username_is_a_duplicate($open);
+            }
+            #[test]
+            fn unknown_users_are_not_found() {
+                super::unknown_users_are_not_found($open);
+            }
+            #[test]
+            fn a_removed_user_is_gone() {
+                super::a_removed_user_is_gone($open);
+            }
+            #[test]
+            fn sessions_are_found_by_their_token_hash() {
+                super::sessions_are_found_by_their_token_hash($open);
+            }
+            #[test]
+            fn sessions_can_be_removed_per_user_and_when_expired() {
+                super::sessions_can_be_removed_per_user_and_when_expired($open);
+            }
+            #[test]
+            fn tokens_are_found_by_hash_and_listed_by_user_then_name() {
+                super::tokens_are_found_by_hash_and_listed_by_user_then_name($open);
+            }
+            #[test]
+            fn token_names_are_unique_per_user() {
+                super::token_names_are_unique_per_user($open);
+            }
+            #[test]
+            fn tokens_are_revoked_by_name_or_by_user() {
+                super::tokens_are_revoked_by_name_or_by_user($open);
+            }
+        }
+    };
+}
+
+mod users {
+    use super::*;
+
+    user_contract_tests!(
+        in_memory,
+        crate::repository::in_memory::InMemoryStore::new()
+    );
+    user_contract_tests!(
+        sqlite,
+        crate::repository::sqlite::SqliteStore::open_in_memory().unwrap()
+    );
+}

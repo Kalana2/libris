@@ -55,6 +55,8 @@ This is a **learning** repo. Follow these rules:
 | TanStack Query, React Router, cmdk, lucide-react | Server data, pages, ⌘K palette, icons |
 | `rmcp` + `schemars` | MCP server (official Rust SDK) and JSON schemas for tool inputs and outputs |
 | `rusqlite` (`bundled`, `chrono`) | SQLite storage, with SQLite compiled in (no system library needed) |
+| `argon2`, `rpassword` | Password hashing (Argon2id), and reading a password from the terminal without echo |
+| `sha2`, `getrandom` | Session tokens: 32 random bytes from the OS, stored only as a SHA-256 hash |
 | oxlint, Prettier, Vitest + Testing Library | Lint, format, tests for `web/` |
 
 ### Commands
@@ -123,7 +125,7 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Store (traits)  →  D
 | `service/` | Use cases that coordinate several entities ("lend book X to member Y") | Print or parse CLI input |
 | `main.rs` / `cli/` | Parse commands, call services, print results | Contain business rules |
 | `src/web/` | HTTP routes, JSON request/response shapes (DTOs), mapping `LibrisError` to status codes, serving the built UI | Contain business rules; be used by `lib.rs` |
-| `src/mcp/` | MCP tools (stdio): argument types, results shaped for a model (`views.rs`), effect hints | Contain business rules; print to stdout (it is the protocol channel) |
+| `src/mcp/` | MCP tools (stdio, and HTTP at `/api/mcp`): argument types, results shaped for a model (`views.rs`), effect hints, read-only filtering | Contain business rules; print to stdout (it is the protocol channel over stdio) |
 | `web/` (front end) | Pages and components that call the HTTP API; derived display data in `web/src/lib/` | Contain business rules: hide impossible actions as a convenience, but let the server decide and show its message |
 
 ### Principles in use
@@ -144,7 +146,7 @@ CLI (cli/), HTTP (web/) or MCP (mcp/)  →  Service  →  Store (traits)  →  D
 | Repository | `repository/` |
 | Builder | `Book::builder()` (planned) |
 | Dependency injection via generics | `LibraryService` |
-| Unit of Work | `Store::transaction`: use cases that write more than once (`lend_book`, `return_book`) |
+| Unit of Work | `Store::transaction`: every write use case, which also records its audit event in the same transaction |
 | Result-based error handling | Everywhere; no panics in non-test code |
 
 ---
@@ -167,6 +169,10 @@ libris/
 │   │   ├── book.rs            # BookId, BookStatus, Book, BookBuilder
 │   │   ├── member.rs          # MemberId, Member
 │   │   ├── loan.rs            # LoanId, Loan
+│   │   ├── event.rs           # Actor, Origin (who + when), Action, Event: the audit log
+│   │   ├── user.rs            # Username, User (Debug hides the password hash)
+│   │   ├── session.rs         # Session: token hash, user, expiry
+│   │   ├── token.rs           # ApiToken: token hash, user, name, read-only
 │   │   └── error.rs           # LibrisError (re-exported as libris::LibrisError)
 │   ├── repository/
 │   │   ├── mod.rs             # BookRepository, MemberRepository, LoanRepository, Store
@@ -178,15 +184,17 @@ libris/
 │   │   └── contract.rs        # tests every Store must pass, run against each store
 │   ├── service/
 │   │   ├── mod.rs
-│   │   └── library.rs         # LibraryService
+│   │   ├── library.rs         # LibraryService
+│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions, API tokens
 │   ├── cli/
 │   │   ├── mod.rs             # clap definitions (Cli, TopCommand, Command)
 │   │   └── commands.rs        # execute(): runs a command and returns the text
-│   ├── mcp/                   # MCP server (rmcp, stdio), in the binary only
-│   │   ├── mod.rs             # LibrisServer, the tools, serve()
+│   ├── mcp/                   # MCP server (rmcp, stdio and HTTP), in the binary only
+│   │   ├── mod.rs             # LibrisServer, the tools, serve() (stdio), http_service() (/api/mcp)
 │   │   └── views.rs           # tool results shaped for a model (JsonSchema)
 │   └── web/                   # HTTP API (axum), in the binary only
 │       ├── mod.rs             # serve(), router() (/api + the built UI), AppState, CORS
+│       ├── auth.rs            # login/logout/me, session cookie, bearer tokens, require_auth middleware
 │       ├── handlers.rs        # one async fn per endpoint
 │       ├── dto.rs             # JSON response shapes
 │       ├── error.rs           # ApiError: LibrisError -> status + JSON body
@@ -198,11 +206,12 @@ libris/
 └── web/                       # the web UI (React + TypeScript, Vite)
     ├── package.json           # scripts: dev, build, check, format
     └── src/
+        ├── queryClient.ts     # the one QueryClient: a 401 anywhere marks the browser signed out
         ├── api/               # typed fetch client (ApiError) and types mirroring dto.rs
         ├── hooks/             # TanStack Query reads, mutations, theme, toasts, overlays
-        ├── lib/               # pure helpers for derived data (views, loan state, dates)
-        ├── components/        # AppShell, Sidebar, tables, drawer, dialogs, ⌘K palette
-        ├── pages/             # Dashboard, Books, Loans/Overdue, Members
+        ├── lib/               # pure helpers (views, loan state, dates, safe sign-in redirects, activity)
+        ├── components/        # AppShell, Sidebar, RequireSignIn, tables, drawer, dialogs, ⌘K palette
+        ├── pages/             # Login, Dashboard, Books, Loans/Overdue, Members
         └── test/              # test setup, renderApp() and a fake API (mockApi)
 ```
 
@@ -229,7 +238,8 @@ libris/
 │   │   └── json.rs
 │   ├── service/
 │   │   ├── mod.rs
-│   │   └── library.rs         # LibraryService
+│   │   ├── library.rs         # LibraryService
+│   │   └── accounts.rs        # AccountService: accounts, password hashing, sessions, API tokens
 │   └── cli/
 │       ├── mod.rs
 │       └── commands.rs
@@ -351,7 +361,7 @@ Clippy runs with `-D warnings`. In a binary crate, an unused `pub fn` or an enum
 | `docs` | documentation |
 | `chore` | tooling, config |
 
-Scopes: `domain`, `repo`, `service`, `cli`, `error`, `tooling`, `web` (the front end in `web/`).
+Scopes: `domain`, `repo`, `service`, `cli`, `error`, `tooling`, `web` (the front end in `web/`), `auth` (accounts and sign-in).
 
 Examples:
 
@@ -411,6 +421,12 @@ feat(domain): add BookStatus with lend/return rules
 | 32 | Unit of Work | `Store` trait, transactions, rollback, failure injection | ✅ Done |
 | 33 | `SqliteStore` | `rusqlite`, schema and migrations, contract tests | ✅ Done |
 | 34 | Switch to SQLite | import/export, WAL + `busy_timeout`, multi-process tests, release v1.4.0 | ✅ Done |
+| 35 | Librarian accounts | migration 2, Argon2id hashing, salts, timing, `user` CLI | ✅ Done |
+| 36 | Sessions + login API | cookies, `SameSite`, hashed session tokens, axum middleware | ✅ Done |
+| 37 | Web UI login | auth state on the client, redirect on 401 | ✅ Done |
+| 38 | API tokens | bearer tokens, revocation, least privilege | ✅ Done |
+| 39 | MCP over HTTP | streamable HTTP transport behind token auth | ✅ Done |
+| 40 | Audit log | who did what, written in the same transaction; identity threaded through every layer | ✅ Done |
 
 Update the **Status** column as lessons are completed.
 

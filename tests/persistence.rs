@@ -1,6 +1,7 @@
 use chrono::NaiveDate;
 use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
+use libris::domain::event::{Actor, Origin};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
 use libris::repository::Store;
@@ -8,6 +9,11 @@ use libris::repository::json::JsonStore;
 use libris::repository::sqlite::SqliteStore;
 use libris::service::library::LibraryService;
 use tempfile::TempDir;
+
+/// Who makes the changes in these tests.
+fn by() -> Origin {
+    Origin::new(Actor::CommandLine, 1_800_000_000)
+}
 
 fn date(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -41,11 +47,14 @@ fn data_survives_restarts<S: Store>(open: impl Fn(&TempDir) -> LibraryService<S>
             .pages(412)
             .build()
             .unwrap();
-        s.add_book(book).unwrap();
-        s.add_member(Member::new(MemberId(1), "Alice", "alice@example.com").unwrap())
-            .unwrap();
+        s.add_book(&by(), book).unwrap();
+        s.add_member(
+            &by(),
+            Member::new(MemberId(1), "Alice", "alice@example.com").unwrap(),
+        )
+        .unwrap();
         let id = s
-            .lend_book(BookId(1), MemberId(1), date(2026, 1, 1))
+            .lend_book(&by(), BookId(1), MemberId(1), date(2026, 1, 1))
             .unwrap();
         assert_eq!(id, LoanId(1));
     }
@@ -58,11 +67,11 @@ fn data_survives_restarts<S: Store>(open: impl Fn(&TempDir) -> LibraryService<S>
         assert_eq!(s.loans().unwrap().len(), 1);
         assert!(!s.list_books().unwrap()[0].is_available());
         assert_eq!(
-            s.lend_book(BookId(1), MemberId(1), date(2026, 1, 2)),
+            s.lend_book(&by(), BookId(1), MemberId(1), date(2026, 1, 2)),
             Err(LibrisError::BookAlreadyBorrowed)
         );
 
-        s.return_book(LoanId(1), date(2026, 1, 10)).unwrap();
+        s.return_book(&by(), LoanId(1), date(2026, 1, 10)).unwrap();
     }
 
     // Third run: the return was saved, and loan IDs continue from the files.
@@ -71,7 +80,7 @@ fn data_survives_restarts<S: Store>(open: impl Fn(&TempDir) -> LibraryService<S>
         assert!(s.list_books().unwrap()[0].is_available());
         assert!(s.get_loan(LoanId(1)).unwrap().is_returned());
         let id = s
-            .lend_book(BookId(1), MemberId(1), date(2026, 1, 11))
+            .lend_book(&by(), BookId(1), MemberId(1), date(2026, 1, 11))
             .unwrap();
         assert_eq!(id, LoanId(2));
     }

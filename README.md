@@ -31,9 +31,12 @@ cargo run -- return --loan 1
 | `add-member`, `list-members` | Manage members |
 | `lend`, `return` | Lend a book to a member and take it back (`--date YYYY-MM-DD` overrides today) |
 | `overdue` | List open loans past their due date, most overdue first |
+| `activity [--limit N]` | The audit log: who changed what, and when, newest first |
 | `serve` | Start the HTTP API and the web UI (see below) |
 | `mcp` | Serve the library to an AI agent over MCP (see below) |
 | `import --from <DIR>`, `export --to <DIR>` | Move a library between JSON files and the database (see below) |
+| `user add <NAME>`, `user list`, `user remove <NAME>` | Manage librarian accounts (see below) |
+| `token create --user U --name N [--read-only]`, `token list`, `token revoke --user U --name N` | Manage API tokens for scripts and agents (see the HTTP API) |
 
 Run `cargo run -- --help` for the options of each command.
 
@@ -66,6 +69,35 @@ by hand (into a directory with no library yet):
 libris --data-dir data export --to backup-2026-12-11
 ```
 
+### The audit log
+
+Every change (adding, lending, returning, marking lost or damaged,
+repairing, removing) records who made it and when, in the same database
+transaction as the change itself, so the log can never miss a change or
+record one that did not happen. The actor is the signed-in librarian, a
+librarian's API token (`alice (token "backup")`), `command line`, or `local
+MCP agent`. Read it with `libris activity`, `GET /api/events`, the
+`recent_activity` MCP tool, or the dashboard. `export` and `import` carry it
+along (`events.json`).
+
+### Librarian accounts
+
+```bash
+libris user add alice          # asks for the password twice, without showing it
+libris user list
+libris user remove alice
+printf '%s\n' "$PASSWORD" | libris user add bob --password-stdin   # for scripts
+```
+
+Usernames are 3 to 32 characters (`a-z`, `0-9`, `.`, `_`, `-`, starting with a
+letter) and are not case-sensitive. Passwords need at least 12 characters;
+that is the only rule. Libris stores an Argon2id hash of each password, never
+the password itself. A password is never accepted as a command-line argument,
+because those end up in shell history and in the process list.
+
+Accounts live in the same database as the library, but `import` and `export`
+copy the library only.
+
 ## Web UI
 
 A browser interface for everything the CLI does, in React and TypeScript
@@ -80,6 +112,12 @@ A browser interface for everything the CLI does, in React and TypeScript
 - **Members:** each member's open loans against their limit.
 - **⌘K / Ctrl+K:** a command palette to jump anywhere, open any book, or start
   an action.
+- **Recent activity:** the dashboard lists the latest changes and who made
+  them, from the audit log.
+- **Sign-in:** a librarian signs in with an account from `libris user add`;
+  the sidebar shows who is signed in, with a sign-out button. A visitor who is
+  not signed in (or whose 12-hour session ran out) lands on the sign-in page
+  and returns to the page they wanted afterwards.
 
 `libris serve` serves the built UI from `web/dist` at `/` (change it with
 `--web-dir`). Without a build it serves the API only and says so. The UI only
@@ -102,12 +140,52 @@ cargo run -- serve --port 8080
 ```
 
 The server uses the same data directory as the CLI (`--data-dir`), and both
-can run at the same time. It listens on `127.0.0.1` only and has no
-authentication, so it is meant for your own machine.
+can run at the same time. It listens on `127.0.0.1` only.
+
+### Signing in
+
+Every library endpoint needs a signed-in librarian. Create an account with
+`libris user add <name>`, then sign in:
+
+```bash
+curl -c cookies.txt -H 'content-type: application/json' \
+  -d '{"username": "alice", "password": "your password"}' localhost:3000/api/login
+curl -b cookies.txt localhost:3000/api/books     # the cookie signs the request in
+curl -b cookies.txt -X POST localhost:3000/api/logout
+```
+
+`POST /api/login` answers with a session cookie (`HttpOnly`, `Secure`,
+`SameSite=Strict`) that lasts 12 hours. The server keeps only a SHA-256 hash
+of it, and signing out deletes the session, so a copied cookie stops working.
+Without a valid session, library endpoints answer `401`
+`{"error": "unauthenticated"}`. A wrong name or password is `401`
+`invalid_credentials`, without saying which part was wrong.
+
+### API tokens
+
+Scripts and AI agents can't fill in a sign-in form, so they use an API
+token instead. Every request carries it in an `Authorization` header:
+
+```bash
+TOKEN=$(libris token create --user alice --name backup-script)   # shown only once
+curl -H "Authorization: Bearer $TOKEN" localhost:3000/api/books
+libris token list                                         # names, never the tokens
+libris token revoke --user alice --name backup-script     # stops working at once
+```
+
+Tokens start with `lbr_`, act as their user, and last until revoked. Libris
+stores only a SHA-256 hash of each one. A `--read-only` token can read
+everything but gets `403 token_read_only` for any change: give a program only
+the access it needs. If a request has an `Authorization` header that is not a
+valid token, it is refused even if it also carries a valid session cookie.
 
 | Method and path | Body | Success |
 |---|---|---|
-| `GET /api/health` | | `200` |
+| `GET /api/health` (no sign-in needed) | | `200` |
+| `POST /api/login` (no sign-in needed) | `{"username", "password"}` | `200` + session cookie |
+| `POST /api/logout` | | `204` |
+| `GET /api/me` | | `200` `{"username"}`, or `401` |
+| `GET /api/events` (`?limit=N`, default 20, at most 200) | | `200` the audit log, newest first: `{"at", "actor", "action", "subject"}` |
 | `GET /api/books` (`?q=text` to search) | | `200` list |
 | `GET /api/books/{id}` | | `200` |
 | `POST /api/books` | `{"id", "title", "author", "year", "pages"}` | `201` |
@@ -124,16 +202,16 @@ authentication, so it is meant for your own machine.
 Dates are `YYYY-MM-DD` and default to today. Unknown fields in a body are
 rejected.
 
-Example session:
+Example session (after signing in as above):
 
 ```bash
-curl -X POST localhost:3000/api/books -H 'content-type: application/json' \
+curl -b cookies.txt -X POST localhost:3000/api/books -H 'content-type: application/json' \
   -d '{"id": 1, "title": "Dune", "author": "Frank Herbert", "year": 1965, "pages": 412}'
-curl -X POST localhost:3000/api/members -H 'content-type: application/json' \
+curl -b cookies.txt -X POST localhost:3000/api/members -H 'content-type: application/json' \
   -d '{"id": 1, "name": "Alice", "email": "alice@example.com"}'
-curl -X POST localhost:3000/api/loans -H 'content-type: application/json' \
+curl -b cookies.txt -X POST localhost:3000/api/loans -H 'content-type: application/json' \
   -d '{"book_id": 1, "member_id": 1}'
-curl localhost:3000/api/loans/overdue
+curl -b cookies.txt localhost:3000/api/loans/overdue
 ```
 
 ### Errors
@@ -185,10 +263,30 @@ chase first?"* or *"Lend Dune to Alice."*
 | `get_book` | One book with its full loan history | read-only |
 | `list_loans` | Open, overdue, returned or all loans, with titles, names and days late (`as_of` for another date) | read-only |
 | `list_members` | Members with their open and overdue loans | read-only |
+| `recent_activity` | The audit log: who changed what, and when | read-only |
 | `add_book`, `add_member` | Add one (the next free ID if none is given) | write |
 | `lend_book`, `return_loan` | Lend for 14 days; return | write |
 | `mark_book_damaged`, `repair_book` | Change a book's condition | write |
 | `mark_book_lost`, `remove_book` | Cannot be undone | write, **destructive** |
+
+### Over HTTP
+
+`libris serve` also serves the same tools at `/api/mcp` (MCP's streamable
+HTTP transport), so an agent on another machine can use the library. It
+needs an API token, like any other API client:
+
+```bash
+libris token create --user alice --name claude --read-only    # or without --read-only
+claude mcp add --transport http libris http://127.0.0.1:3000/api/mcp \
+  --header "Authorization: Bearer lbr_..."
+```
+
+A read-only token sees and can call only the five read-only tools; a full
+token gets all thirteen. The endpoint is stateless (each request is a
+complete MCP exchange answered with JSON), and it only accepts requests
+addressed to `localhost` or `127.0.0.1` for now, which blocks DNS rebinding
+attacks. Over stdio, `libris mcp` needs no token: whoever can run it already
+has the database file.
 
 Every tool calls the same `LibraryService` as the CLI and the web UI, so the
 same rules apply and a refusal comes back with the same message (for example

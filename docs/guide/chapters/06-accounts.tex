@@ -1,0 +1,2781 @@
+\chapter{Accounts, sign-in and the audit log}
+
+Until now, `libris serve` listened only on `127.0.0.1` and asked nobody for a password. That is
+fine on your own laptop: anyone who can reach the port is already sitting at the machine. It stops
+being fine the moment the server is on the internet. Then anyone who finds the address could lend,
+remove and mark books lost. Before deployment, the server must know \emph{who} is asking. This
+chapter takes the first two steps: accounts with safely stored passwords (Lesson 35), then signing
+in with a session cookie, which the HTTP API now requires (Lesson 36). Later lessons add the
+web sign-in page, API tokens, MCP over HTTP and, last, an audit log that records who changed
+what (Lesson 40).
+
+% ============================================================================
+\lesson{35}{Librarian accounts}{migration 2, Argon2id hashing, salts, timing, the user CLI}{feat(auth): add librarian accounts with Argon2id password hashing}
+
+\subsection{Username: identity rules in one type}
+
+\begin{lstlisting}
+/// A librarian's sign-in name: 3 to 32 of `a-z`, `0-9`, `.`, `_` and `-`,
+/// starting with a letter. Stored in lowercase, so `Alice` and `alice` are
+/// the same person and cannot be registered twice.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Username(String);
+
+impl Username {
+    pub fn new(name: &str) -> Result<Self, LibrisError> {
+        let name = name.trim().to_lowercase();
+        // ... length 3..=32, starts with a letter, allowed characters only
+        Ok(Self(name))
+    }
+}
+\end{lstlisting}
+
+The username is the user's identity: their key in storage. Like `BookId` in Lesson 2, it is a
+newtype, and its field is private, so `Username::new` is the \emph{only} way to make one. Any
+function that takes a `&Username` knows the rules were checked.
+
+\begin{why}
+Lowercasing on creation makes \enquote{Alice} and \enquote{alice} one account. Without it, two
+people could register near-identical names, and signing in would depend on the exact capitals
+someone typed.
+\end{why}
+
+\begin{compare}
+In Python you would validate in `__init__` and hope nobody builds the object another way (for
+example with `object.__new__`). In Rust the private field makes that impossible.
+\end{compare}
+
+\subsection{User: a Debug that hides the hash}
+
+\begin{lstlisting}
+/// Written by hand instead of derived, so the hash never ends up in a log
+/// line or an error message by accident (`{:?}` is easy to print).
+impl fmt::Debug for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("password_hash", &"<redacted>")
+            .finish()
+    }
+}
+\end{lstlisting}
+
+`#[derive(Debug)]` prints every field, and `{:?}` ends up in logs, panic messages and error
+reports without anyone deciding it should. A hash is not the password, but a leaked hash can be
+attacked offline (see below). Writing `Debug` by hand makes \enquote{never log it} the default
+instead of something to remember. The test `debug_output_hides_the_password_hash` checks it.
+
+\subsection{Never store passwords: store a hash}
+
+A \term{hash} is a one-way fingerprint: the same input always gives the same output, but the
+output cannot be turned back into the input. At sign-in, Libris hashes what the person typed and
+compares. The table shows what each way of storing passwords means if the database leaks:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Stored as} & \textbf{If the database leaks}\\
+\midrule
+Plain text & Every password is exposed at once, including on every other site where people
+reused it.\\
+Encrypted & The key lives on the same server and usually leaks too. Then it is plain text.\\
+Fast hash (SHA-256) & A GPU tries about ten billion guesses a second. Most real passwords fall
+within minutes.\\
+Argon2id (slow, salted) & Each guess costs about 19 MB of memory and real time. Guessing becomes
+thousands of times more expensive.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{Slow on purpose}
+For you, one sign-in costs a few tens of milliseconds, which nobody notices. For an attacker
+trying billions of guesses, the same cost is fatal. Argon2id also needs a lot of \emph{memory} per
+guess, which defeats GPUs: they have thousands of cores but little memory each. Argon2id won the
+2015 Password Hashing Competition and is OWASP's first recommendation.
+
+\begin{lstlisting}
+fn hash(password: &str) -> Result<String, LibrisError> {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|e| LibrisError::Storage(format!("could not hash the password: {e}")))
+}
+\end{lstlisting}
+
+\subsubsection{The salt}
+`hash_password` mixes 16 random bytes (the \term{salt}) into every hash, so the same password hashes
+differently each time. The test `the_same_password_hashes_differently_every_time` checks it.
+
+\begin{without}
+Without a salt, two users with the password \texttt{Summer2026!} get the same hash: cracking one
+cracks both. Worse, attackers can use \term{rainbow tables}, precomputed hashes of millions of
+common passwords, and look a hash up instead of guessing. With a salt, every hash must be attacked
+separately, from scratch.
+\end{without}
+
+\subsubsection{The PHC string}
+Everything needed to check a password later fits in one text column:
+
+\begin{lstlisting}[style=plain,language={}]
+$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>
+ algorithm version  memory (KiB), passes, threads
+\end{lstlisting}
+
+Because the settings travel with each hash, they can be raised in a later version, and old hashes
+still verify with their own stored settings.
+
+\subsection{authenticate: three leaks it avoids}
+
+\begin{lstlisting}
+pub fn authenticate(&self, name: &str, password: &str) -> Result<User, LibrisError> {
+    let found = Username::new(name)
+        .ok()
+        .and_then(|name| self.users.get_user(&name).ok());
+    match found {
+        Some(user) if verify(password, user.password_hash()) => Ok(user),
+        Some(_) => Err(LibrisError::InvalidCredentials),
+        None => {
+            // Hash anyway, so "no such user" takes as long as "wrong
+            // password". Otherwise the response time alone would tell
+            // an attacker which usernames exist.
+            if let Some(dummy) = DUMMY_HASH.as_deref() {
+                verify(password, dummy);
+            }
+            Err(LibrisError::InvalidCredentials)
+        }
+    }
+}
+\end{lstlisting}
+
+\begin{enumerate}
+  \item \textbf{One vague error.} A wrong password and an unknown name both give the same
+    error, `InvalidCredentials`: \enquote{wrong username or password}. If the messages differed, anyone
+    could test which usernames exist, then attack only those.
+  \item \textbf{The same timing.} With identical messages, \enquote{unknown user} would still answer
+    in a fraction of a millisecond (nothing to hash) and \enquote{wrong password} in tens of
+    milliseconds. That difference is measurable over a network. So an unknown name is checked
+    against a dummy hash anyway. `DUMMY_HASH` is a `LazyLock`: computed once, on first use.
+  \item \textbf{Constant-time comparison.} A naive `==` stops at the first byte that differs, so
+    its speed leaks how much of a value matched. argon2's `verify_password` compares every byte
+    regardless.
+\end{enumerate}
+
+\begin{compare}
+`LazyLock` is a Python module-level value created on first access, or a C++ function-local
+`static` (which C++11 also initialises once, thread-safely).
+\end{compare}
+
+\subsection{The password policy: length only}
+
+\begin{lstlisting}
+/// Shortest password accepted, in characters. Length is what makes a
+/// password hard to guess, so it is the only rule.
+pub const MIN_PASSWORD_LEN: usize = 12;
+
+/// Longest password accepted. Hashing is deliberately slow, so without a
+/// limit a megabyte-long "password" would be a cheap way to load the server.
+pub const MAX_PASSWORD_LEN: usize = 256;
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{No composition rules.} Current NIST guidance (SP 800-63B) drops rules like
+    \enquote{one digit and one symbol}: they mostly produce \texttt{Password1!}.
+    \texttt{correct horse battery staple} is far harder to guess.
+  \item \textbf{A maximum too.} Each hash is expensive on purpose, so an unlimited length would
+    be a cheap way to tie up the server.
+  \item \textbf{Characters, not bytes.} `chars().count()` counts twelve emoji as twelve, though they
+    are 48 bytes. The test `password_length_is_enforced` covers it.
+\end{itemize}
+
+\subsection{Storage: migration step 2}
+
+\begin{lstlisting}[style=plain,language=SQL]
+-- 2: librarian accounts. Only a hash of each password is stored, never
+-- the password; the check keeps a plain password from slipping in.
+CREATE TABLE users (
+    name          TEXT NOT NULL PRIMARY KEY,
+    password_hash TEXT NOT NULL CHECK (password_hash LIKE '$argon2%')
+) STRICT;
+\end{lstlisting}
+
+This is the first real use of Lesson 33's migrations. Step 1 was not edited; step 2 was
+appended. A v1.4 database, at version 1, runs step 2 the next time it is opened and keeps every
+book. `a_version_1_database_is_upgraded_and_keeps_its_data` simulates exactly that, and
+`a_plain_password_cannot_be_stored` shows the `CHECK` refusing a plain password if a future bug
+ever tried to store one.
+
+\subsubsection{UserRepository is not part of Store}
+
+\begin{lstlisting}
+/// Storage for librarian accounts.
+///
+/// Not part of `Store`: accounts are not library data. Import and export
+/// copy the library only, and a JSON directory has no accounts at all, so
+/// only the stores that can hold accounts implement this.
+pub trait UserRepository {
+    fn add_user(&mut self, user: User) -> Result<(), LibrisError>;
+    fn get_user(&self, name: &Username) -> Result<User, LibrisError>;
+    fn remove_user(&mut self, name: &Username) -> Result<User, LibrisError>;
+    fn list_users(&self) -> Result<Vec<User>, LibrisError>;
+}
+\end{lstlisting}
+
+\begin{why}
+Interface Segregation again. Adding users to `Store` would force `JsonStore` to implement them
+with a fake or empty version just to satisfy the trait. Instead, `InMemoryStore` and `SqliteStore`
+implement it, and a second, smaller contract suite (four rules, two stores) keeps them agreeing,
+as the store contract of Lesson 33 does for the library.
+\end{why}
+
+\subsection{The command line: never a password in argv}
+
+\begin{lstlisting}[style=plain,language={}]
+libris user add alice                       # asks twice, typing hidden
+printf '%s\n' "$PW" | libris user add bob --password-stdin   # for scripts
+libris user list
+libris user remove alice
+\end{lstlisting}
+
+\begin{lstlisting}
+fn password_from_terminal() -> Result<String, Box<dyn Error>> {
+    let password = rpassword::prompt_password("Password: ")?;
+    let again = rpassword::prompt_password("Password again: ")?;
+    if password != again {
+        return Err("the passwords do not match".into());
+    }
+    Ok(password)
+}
+\end{lstlisting}
+
+There is deliberately no `--password` option, and a test asserts the parser rejects one.
+
+\begin{without}
+A password given as a command-line argument lands in your shell history (`~/.zsh_history`), in the
+process list (`ps aux` shows every user's command lines), and often in CI logs. A hidden prompt or
+standard input leaves no trace. Docker does the same with `docker login --password-stdin`.
+\end{without}
+
+The test `the_password_is_nowhere_in_the_data_directory` creates an account through the real
+binary, then scans every byte of every file Libris left behind (the database and any WAL files)
+for the password. It is not there.
+
+\subsection{One build tweak}
+
+\begin{lstlisting}[style=plain,language={}]
+# Argon2 is slow on purpose, and without optimisation (the default for
+# `cargo build` and `cargo test`) it is many times slower still. Optimise just
+# the hashing crates, so tests and debug builds stay quick.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+\end{lstlisting}
+
+Only the hashing crates are optimised, so the account tests run in about a third of a second
+while the rest of the debug build stays fast to compile.
+
+\begin{exercise}
+\begin{enumerate}
+  \item Run \texttt{sqlite3 data/libris.db "SELECT * FROM users"} and name each
+    \texttt{\$}-separated part of your PHC string: algorithm, version, parameters, salt, hash.
+  \item In `authenticate`, temporarily delete the dummy-hash `verify` call. Write a small test
+    that times twenty calls of `authenticate("mallory", ...)` against twenty with a wrong password
+    for an existing user, and print both averages. You will see the timing leak with your own
+    eyes. Then put the line back.
+\end{enumerate}
+\end{exercise}
+
+% ============================================================================
+\lesson{36}{Sessions and the login API}{cookies, HttpOnly/Secure/SameSite, hashed session tokens, axum middleware, route\_layer}{feat(auth): add sessions and the login API}
+
+Lesson 35 can check a password. But HTTP is \term{stateless}: every request arrives on its own,
+and the server remembers nothing between them. Sending the password with every request would mean
+storing it in the browser and running a slow Argon2 check on every click. Instead, the browser
+signs in \emph{once}, receives a \term{session token}, and shows that token with every request
+after. This lesson adds the token, where it is kept, how the browser carries it, and the guard
+that turns every library route away without it.
+
+\subsection{The flow}
+
+\begin{lstlisting}[style=plain,language={}]
+POST /api/login {"username":"kala","password":"..."}
+  <- 200 {"username":"kala"}
+     Set-Cookie: libris_session=<64 hex>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
+GET /api/books          Cookie: libris_session=<64 hex>   <- 200 [...]
+GET /api/books          (no cookie)                       <- 401 {"error":"unauthenticated"}
+POST /api/logout        Cookie: libris_session=<64 hex>   <- 204, cookie cleared, session deleted
+\end{lstlisting}
+
+\subsection{The token: random, and stored only as a hash}
+
+A session token is 32 bytes from the operating system's secure random source, written as 64 hex
+characters:
+
+\begin{lstlisting}
+/// Random bytes in a session token: 256 bits, far beyond guessing.
+const TOKEN_BYTES: usize = 32;
+
+fn new_token() -> Result<String, LibrisError> {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| LibrisError::Storage(format!("no secure randomness available: {e}")))?;
+    Ok(to_hex(&bytes))
+}
+
+/// SHA-256 of the token, as hex. A fast hash is enough here, unlike for
+/// passwords: a token is 256 random bits, so there is nothing to guess, and
+/// a slow hash would make every request slow.
+fn token_hash(token: &str) -> String {
+    to_hex(&Sha256::digest(token.as_bytes()))
+}
+\end{lstlisting}
+
+The database never sees the token itself, only `token_hash(token)`. The browser sends the token;
+the server hashes it and looks the hash up.
+
+\begin{why}
+A token is as good as a password while it lives. If the database kept tokens, anyone who got a
+copy of `libris.db` (a backup, a stolen laptop, a leaked volume snapshot) could sign in as every
+librarian with an open session. With only hashes stored, the copy is useless: you cannot turn a
+SHA-256 hash back into the token.
+\end{why}
+
+\begin{note}[Why a fast hash is right here and wrong for passwords]
+Lesson 35 used deliberately slow Argon2 because passwords are \emph{guessable}: people pick from a
+small set, and an attacker with the hash tries the likely ones. A session token is 256 random bits:
+there are $2^{256}$ possibilities and no likely ones, so even a billion guesses a second would not
+find one before the sun burns out. Slowness buys nothing, and it would cost about 30 ms on
+\emph{every} request, because every request checks its session. So: slow hash for low-entropy
+secrets people choose, fast hash for high-entropy secrets machines generate.
+\end{note}
+
+\subsection{Storage: migration 3 and a SessionRepository}
+
+The migration system from Lesson 33 gets its third step, appended, never edited into the old ones:
+
+\begin{lstlisting}[style=plain,language={}]
+// 3: sign-in sessions. The token itself lives only in the browser's
+// cookie; this table keeps its SHA-256 hash (64 hex characters).
+CREATE TABLE sessions (
+    token_hash TEXT    NOT NULL PRIMARY KEY CHECK (length(token_hash) = 64),
+    user_name  TEXT    NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX sessions_by_user ON sessions (user_name);
+\end{lstlisting}
+
+The `CHECK` is the same kind of guard rail as Lesson 35's \texttt{LIKE '\$argon2\%'}: if a future bug
+tried to store a raw token or anything else, the database refuses it. The index makes \enquote{sign
+this user out everywhere} fast.
+
+A new trait, `SessionRepository`, sits beside `UserRepository` (and, like it, outside `Store`):
+
+\begin{lstlisting}
+pub trait SessionRepository {
+    fn add_session(&mut self, session: Session) -> Result<(), LibrisError>;
+    /// `None` if no session has this token hash.
+    fn get_session(&self, token_hash: &str) -> Result<Option<Session>, LibrisError>;
+    /// Ends one session. Ending a session that does not exist is not an
+    /// error: signing out twice is fine.
+    fn remove_session(&mut self, token_hash: &str) -> Result<(), LibrisError>;
+    fn remove_sessions_of(&mut self, user: &Username) -> Result<(), LibrisError>;
+    fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError>;
+}
+\end{lstlisting}
+
+`InMemoryStore` and `SqliteStore` both implement it, and two new contract tests run against both,
+so the two stores agree on details such as \enquote{removing twice is fine} and \enquote{expired at
+exactly \texttt{expires\_at}}.
+
+\subsection{The use cases: login, session\_user, logout}
+
+`AccountService` now requires both traits, `U: UserRepository + SessionRepository`, and gains three
+methods. The clock is a parameter (`now`, Unix seconds), just as `today` was for overdue loans, so
+tests can jump twelve hours ahead without waiting:
+
+\begin{lstlisting}
+pub const SESSION_LIFETIME_SECS: i64 = 12 * 60 * 60;
+
+pub fn login(&mut self, name: &str, password: &str, now: i64)
+    -> Result<(String, User), LibrisError> {
+    let user = self.authenticate(name, password)?;
+    // A convenient moment to forget sessions nobody can use any more.
+    self.users.remove_expired_sessions(now)?;
+    let token = new_token()?;
+    let expires_at = now.saturating_add(SESSION_LIFETIME_SECS);
+    self.users
+        .add_session(Session::new(token_hash(&token), user.name().clone(), expires_at))?;
+    Ok((token, user))
+}
+
+pub fn session_user(&mut self, token: &str, now: i64) -> Result<Username, LibrisError> {
+    let hash = token_hash(token);
+    match self.users.get_session(&hash)? {
+        Some(session) if !session.is_expired(now) => Ok(session.user().clone()),
+        Some(_) => {
+            self.users.remove_session(&hash)?;
+            Err(LibrisError::Unauthenticated)
+        }
+        None => Err(LibrisError::Unauthenticated),
+    }
+}
+
+pub fn logout(&mut self, token: &str) -> Result<(), LibrisError> {
+    self.users.remove_session(&token_hash(token))
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item `login` returns the token: the only moment it exists outside the browser.
+  \item Each sign-in gets a new token, and several can be valid at once (laptop and phone).
+  \item An unknown token and an expired token both give the new error `Unauthenticated`
+    (HTTP 401, code \texttt{unauthenticated}); an expired session is deleted on the spot.
+  \item Twelve hours is a working day: a session forgotten on a shared computer closes by itself.
+\end{itemize}
+
+`remove_user` now signs the user out everywhere, and the order of its two writes is chosen on
+purpose:
+
+\begin{lstlisting}
+/// Deletes an account and signs it out everywhere. The sessions go
+/// first: if deleting the user then fails, the worst case is a user who
+/// must sign in again, never a session that outlives its account.
+pub fn remove_user(&mut self, name: &str) -> Result<User, LibrisError> {
+    let name = Username::new(name)?;
+    self.users.get_user(&name)?;
+    self.users.remove_sessions_of(&name)?;
+    self.users.remove_user(&name)
+}
+\end{lstlisting}
+
+\begin{note}[A fix to Lesson 35, by Lesson 33's rule]
+`authenticate` used to turn \emph{every} failed lookup into \enquote{wrong username or password},
+including a storage failure. That is the mistake Lesson 33 warned about: an error must never become
+a plausible wrong answer. Now only `UserNotFound` counts as \enquote{no such user}; any other error
+is returned as itself, so a broken database shows up as a 500, not as librarians mysteriously
+mistyping their passwords.
+\end{note}
+
+\subsection{The cookie and the attack each attribute blocks}
+
+The token travels in a \term{cookie}: a small value the server sets with a `Set-Cookie` header and
+the browser sends back on every request to the same site, automatically.
+
+\begin{lstlisting}
+fn session_cookie(token: &str, max_age: i64) -> Result<HeaderValue, ApiError> {
+    let cookie =
+        format!("{COOKIE}={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={max_age}");
+    HeaderValue::try_from(cookie)
+        .map_err(|e| ApiError::from(LibrisError::Storage(format!("bad cookie: {e}"))))
+}
+\end{lstlisting}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\ttfamily}l X X@{}}
+\toprule
+\textrm{\textbf{Attribute}} & \textbf{What it does} & \textbf{Attack it blocks}\\
+\midrule
+HttpOnly & Page JavaScript cannot read the cookie & XSS: a script injected into the page
+  cannot steal the session and send it away\\
+Secure & Sent only over HTTPS (browsers treat \texttt{localhost} as secure, so it works while
+  developing) & Sniffing: on public Wi-Fi, a plain HTTP request would show the token to anyone
+  listening\\
+SameSite=Strict & Not sent with requests started by another site & CSRF: a page on another site
+  cannot make your browser lend or delete books with your session\\
+Path=/ & Sent to the whole app & (scope, not an attack)\\
+Max-Age & The browser drops it after 12 hours & A stale cookie lingering on a shared machine\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{note}[A second wall against CSRF]
+The write endpoints only accept bodies sent with `content-type: application/json` (Lesson 17's
+`AppJson`). An HTML form on another site can only send form encodings, and a script on another
+site that tries to send JSON triggers a CORS preflight, which Libris refuses for unknown origins
+(Lesson 19). So even a browser that ignored `SameSite` would not get a cross-site write through.
+\end{note}
+
+Reading the cookie back means splitting the `Cookie` header, which can hold several cookies:
+
+\begin{lstlisting}
+/// The header looks like `Cookie: theme=dark; libris_session=3f9a...`.
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, token)| token.to_string())
+}
+\end{lstlisting}
+
+The comparison is on the whole name, so a cookie called \texttt{libris\_session\_old} is not
+mistaken for ours (a unit test checks exactly that).
+
+\begin{compare}[In Python and C++]
+Flask and Django do the same with their session cookies, and Django's defaults include
+`HttpOnly` and `SameSite=Lax`. Flask's default session, though, stores the data \emph{in} the
+cookie, signed but readable, and cannot be revoked on the server. Libris uses the server-side
+model (like Django's database sessions): the cookie is only a random key, and deleting the row ends
+the session at once. In C++ there is no standard web stack; frameworks such as Drogon or Crow
+leave these flags to you, which is why it pays to know what each one is for.
+\end{compare}
+
+\subsection{The guard: one middleware in front of the library}
+
+The router now has two parts. The public part is open to everyone; the library part is wrapped in
+a middleware:
+
+\begin{lstlisting}
+// Open to everyone: whether the server is up, and how to sign in.
+let public = Router::new()
+    .route("/health", get(handlers::health))
+    .route("/login", post(auth::login::<A>))
+    .route("/logout", post(auth::logout::<A>))
+    .route("/me", get(auth::me::<A>))
+    .with_state(auth_state.clone());
+
+// The library: every route behind `require_session`. `route_layer`
+// wraps only these routes, so an unknown URL is still a 404, not a 401.
+let library = Router::new()
+    .route("/books", get(handlers::list_books::<S>).post(handlers::add_book::<S>))
+    // ... every other library route
+    .route_layer(middleware::from_fn_with_state(auth_state, auth::require_session::<A>))
+    .with_state(state);
+
+let api = public.merge(library).fallback(handlers::route_not_found);
+\end{lstlisting}
+
+\begin{lstlisting}
+/// Middleware in front of every library route: no valid session, no access.
+/// The request never reaches the handler, so no handler can forget to check.
+pub async fn require_session<A>(
+    State(auth): State<AuthState<A>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError>
+where
+    A: UserRepository + SessionRepository + Send + 'static,
+{
+    signed_in_user(&auth, request.headers())?;
+    Ok(next.run(request).await)
+}
+\end{lstlisting}
+
+\begin{why}
+A check inside each handler works until someone adds handler number fourteen and forgets it. A
+middleware on the whole group makes \enquote{signed in} the default: a new library route is
+protected the moment it is added to that router. `route_layer` (rather than `layer`) applies the
+guard only to routes that matched, so a typo in a URL still answers 404 \texttt{route\_not\_found}
+instead of a misleading 401.
+\end{why}
+
+Why are those four routes public? `health` must answer monitoring tools that hold no session;
+`login` cannot require being logged in; `logout` is harmless without a session (it still clears
+the cookie); `me` is how the web UI asks \enquote{am I signed in?} and expects a 401 when not.
+The built web UI itself (the static files) is public too: the browser must be able to load the
+sign-in page.
+
+The handlers themselves did not change at all: the library code still knows nothing about
+sessions. That is the layered architecture paying off again.
+
+\subsection{Signing out really signs out}
+
+`POST /api/logout` deletes the session row and answers with a cookie whose `Max-Age=0`, which tells
+the browser to drop it. The server side matters most: if a copy of the cookie survived somewhere
+(another tab, a proxy log, an attacker), it stops working immediately, because the hash it maps to
+is gone. A cookie that only \enquote{expires} in the browser would keep working for anyone holding
+a copy.
+
+\subsection{How it is tested}
+
+Sessions are tested at four levels, from the smallest piece to the real server. Each level catches
+mistakes the others cannot.
+
+\subsubsection{1. Unit tests of the service, with a fixed clock}
+`login`, `session_user` and `logout` take `now` as a parameter, so the tests never read the real
+clock. They pick a fixed moment and move it by hand:
+
+\begin{lstlisting}
+const NOW: i64 = 1_800_000_000;
+
+#[test]
+fn a_session_expires_and_is_then_forgotten() {
+    let mut s = service();
+    let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+    let end = NOW + SESSION_LIFETIME_SECS;
+    assert!(s.session_user(&token, end - 1).is_ok());
+    assert_eq!(
+        s.session_user(&token, end),
+        Err(LibrisError::Unauthenticated)
+    );
+    assert!(s.users.sessions_is_empty());
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the exact boundary (valid one second before, invalid at the second of
+expiry) and that an expired session is deleted, not just refused. With the real clock this test
+would need to wait twelve hours, or would pass or fail depending on when it ran.
+
+The same fixture checks the security promise directly, by looking inside the store:
+
+\begin{lstlisting}
+#[test]
+fn only_the_hash_of_the_token_is_stored() {
+    let mut s = service();
+    let (token, _) = s.login("alice", GOOD, NOW).unwrap();
+    assert!(s.users.get_session(&token).unwrap().is_none());
+    let stored = s.users.get_session(&token_hash(&token)).unwrap().unwrap();
+    assert_ne!(stored.token_hash(), token);
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the raw token is not a key in storage; only its hash is. Other service
+tests prove that a wrong password starts no session, that every sign-in gets a new token, that
+signing out twice is fine, that unknown tokens are refused, and that removing a user kills their
+sessions.
+
+\subsubsection{2. Contract tests, run against both stores}
+The session rules for storage are written once, as generic functions. Lesson 35's contract
+macro then runs each one against both stores, the in-memory one and SQLite:
+
+\begin{lstlisting}
+fn sessions_can_be_removed_per_user_and_when_expired<U: SessionRepository>(mut sessions: U) {
+    sessions.add_session(session('a', "alice", 100)).unwrap();
+    sessions.add_session(session('b', "alice", 300)).unwrap();
+    sessions.add_session(session('c', "carol", 300)).unwrap();
+    sessions.add_session(session('d', "carol", 200)).unwrap();
+
+    sessions.remove_expired_sessions(200).unwrap(); // a (100) and d (200) are expired
+    assert_eq!(sessions.get_session(&"a".repeat(64)).unwrap(), None);
+    assert_eq!(sessions.get_session(&"d".repeat(64)).unwrap(), None);
+
+    sessions.remove_sessions_of(&name("alice")).unwrap();
+    assert_eq!(sessions.get_session(&"b".repeat(64)).unwrap(), None);
+    assert!(sessions.get_session(&"c".repeat(64)).unwrap().is_some());
+}
+
+mod users {
+    use super::*;
+    user_contract_tests!(in_memory, crate::repository::in_memory::InMemoryStore::new());
+    user_contract_tests!(sqlite, crate::repository::sqlite::SqliteStore::open_in_memory().unwrap());
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the SQL (\texttt{expires\_at <= ?1}) and the in-memory `retain` agree on
+the edge case \enquote{expired at exactly 200}, and \enquote{remove per user} leaves other users
+alone. The service tests use the in-memory store; the contract tests are what make those results
+valid for SQLite too (Liskov, made executable, as in Lesson 33).
+
+\subsubsection{3. Unit tests of the cookie code}
+The cookie helpers are plain functions, so they are tested without any server:
+
+\begin{lstlisting}
+#[test]
+fn the_session_token_is_found_among_other_cookies() {
+    let found = session_token(&headers("theme=dark; libris_session=abc123; lang=en"));
+    assert_eq!(found.as_deref(), Some("abc123"));
+    assert_eq!(session_token(&headers("theme=dark")), None);
+    // A cookie whose name only starts the same is not ours.
+    assert_eq!(session_token(&headers("libris_session_old=x")), None);
+    assert_eq!(session_token(&HeaderMap::new()), None);
+}
+\end{lstlisting}
+
+\textbf{What it proves:} the parser finds our cookie among others, ignores look-alike names, and
+handles a missing header. A sibling test asserts that the `Set-Cookie` value contains every
+protective attribute, so removing `HttpOnly` by accident fails a test instead of silently opening
+a hole.
+
+\subsubsection{4. HTTP tests through the whole router, without a network}
+The web tests build the real router and send requests through tower's `oneshot`, which calls the
+router like a function: no port, no socket, but every layer runs (CORS, the session middleware,
+extractors, error mapping). All forty existing web tests suddenly needed a session; instead of
+editing each one, the fixture signs a librarian in once:
+
+\begin{lstlisting}
+/// A router plus the cookie of a librarian who is already signed in.
+struct TestApp {
+    router: Router,
+    cookie: String,
+}
+
+fn test_app(service: LibraryService<InMemoryStore>, web_dir: Option<&Path>) -> TestApp {
+    let mut accounts = AccountService::new(InMemoryStore::new());
+    accounts.add_user("librarian", PASSWORD).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let (token, _) = accounts.login("librarian", PASSWORD, now).unwrap();
+    TestApp {
+        router: router(service, accounts, web_dir),
+        cookie: format!("{}={token}", auth::COOKIE),
+    }
+}
+\end{lstlisting}
+
+and
+`send_as` lets a test choose the cookie, or none, and read the `Set-Cookie` header:
+
+\begin{lstlisting}
+async fn send_as(
+    app: &TestApp,
+    cookie: Option<&str>,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    // ... JSON body if given
+    let response = app.router.clone().oneshot(request.unwrap()).await.unwrap();
+    let status = response.status();
+    let set_cookie = response
+        .headers()
+        .get("set-cookie")
+        .map(|v| v.to_str().unwrap().to_string());
+    // ... parse the JSON body
+}
+\end{lstlisting}
+
+Because the ordinary `get`/`post` helpers send the librarian's cookie, the forty existing API
+tests kept working unchanged: they now also prove the library routes work \emph{when signed in}.
+The new tests use `send_as` for the other cases:
+
+\begin{lstlisting}
+#[tokio::test]
+async fn signing_out_ends_the_session_on_the_server() {
+    let app = app();
+    let (status, set_cookie, _) =
+        send_as(&app, Some(&app.cookie), "POST", "/api/logout", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(set_cookie.unwrap().contains("Max-Age=0"));
+
+    // A copy of the old cookie no longer works.
+    let (status, _, _) = send_as(&app, Some(&app.cookie), "GET", "/api/books", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // ...
+}
+\end{lstlisting}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.42\linewidth} X@{}}
+\toprule
+\textbf{Web test} & \textbf{What it proves}\\
+\midrule
+\texttt{library\_\allowbreak{}routes\_\allowbreak{}need\_\allowbreak{}a\_\allowbreak{}session} & Every library route answers 401 without a cookie and
+  with a forged one; a refused write changes nothing\\
+\texttt{health\_\allowbreak{}and\_\allowbreak{}unknown\_\allowbreak{}urls\_\allowbreak{}do\_\allowbreak{}not\_\allowbreak{}need\_\allowbreak{}a\_\allowbreak{}session} & \texttt{route\_layer} guards only
+  matched routes: health is public, a typo is still 404\\
+\texttt{signing\_\allowbreak{}in\_\allowbreak{}sets\_\allowbreak{}a\_\allowbreak{}protective\_\allowbreak{}cookie\_\allowbreak{}that\_\allowbreak{}opens\_\allowbreak{}the\_\allowbreak{}library} & Login returns the
+  user, the cookie has all four attributes, and that cookie works for the library and
+  \texttt{/api/me}\\
+\texttt{a\_\allowbreak{}wrong\_\allowbreak{}password\_\allowbreak{}gets\_\allowbreak{}no\_\allowbreak{}cookie} & Wrong password and unknown user both give 401
+  \texttt{invalid\_credentials} and no \texttt{Set-Cookie}\\
+\texttt{signing\_\allowbreak{}out\_\allowbreak{}ends\_\allowbreak{}the\_\allowbreak{}session\_\allowbreak{}on\_\allowbreak{}the\_\allowbreak{}server} & Logout clears the cookie
+  \emph{and} kills the session: a copied cookie stops working\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{5. End to end, with curl against the real server}
+Finally, the real binary with a real SQLite file, driven by curl. The cookie jar file (\texttt{-c}
+to save, \texttt{-b} to send) plays the browser:
+
+\begin{lstlisting}[style=plain,language={}]
+printf '%s\n' 'correct horse battery staple' | libris --data-dir $S user add kala --password-stdin
+libris --data-dir $S serve --port 3918 &
+curl -i localhost:3918/api/books                                   # no cookie
+curl -i -c jar -H 'content-type: application/json' \
+  -d '{"username":"kala","password":"correct horse battery staple"}' localhost:3918/api/login
+curl -b jar localhost:3918/api/me
+curl -b jar -X POST localhost:3918/api/logout
+curl -b jar localhost:3918/api/books                               # the same cookie again
+sqlite3 $S/libris.db "PRAGMA user_version; SELECT count(*) FROM sessions;"
+\end{lstlisting}
+
+The responses:
+
+\begin{lstlisting}[style=plain,language={}]
+--- no cookie:
+HTTP/1.1 401 Unauthorized
+{"error":"unauthenticated","message":"sign in first"}
+--- login:
+HTTP/1.1 200 OK
+set-cookie: libris_session=<64 hex chars>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200
+{"username":"kala"}
+--- with cookie:
+{"username":"kala"}        (GET /api/books: 200)
+--- logout, then the same cookie:
+204
+{"error":"unauthenticated","message":"sign in first"}
+--- what the database holds:
+3        (schema version: migration 3 ran)
+0        (sessions left after logout)
+\end{lstlisting}
+
+\textbf{What it proves:} everything the in-process tests cannot: the real cookie header a real
+HTTP client receives, the migration applied to a real file, and that logout really removed the row
+from disk.
+
+\subsection{Trade-offs and what is not done yet}
+
+\begin{without}
+Without sessions, every request would carry the password, the browser would have to keep it, and
+every click would pay a 30 ms Argon2 check. Without the server-side session table, a stolen cookie
+could not be revoked: it would work until it expired.
+\end{without}
+
+\begin{itemize}
+  \item \textbf{No rate limit on login yet.} Argon2 makes each guess slow, but nothing stops many
+    guesses in a row. A limit per address is planned before deployment.
+  \item \textbf{The accounts mutex is held during Argon2.} A login holds the lock for tens of
+    milliseconds, and every request needs that lock to check its session, so a login briefly delays
+    other requests, and it blocks a tokio worker thread. Fine for a handful of librarians; the next
+    step would be `tokio::task::spawn_blocking` and checking the password outside the lock.
+  \item \textbf{The web UI now gets 401 everywhere.} It has no sign-in page yet; Lesson 37 adds it.
+  \item \textbf{The CLI and MCP over stdio stay unauthenticated} on purpose: whoever can run the
+    binary on the machine can already open `libris.db` directly, so a password there would protect
+    nothing. The trust boundary is the network, and that is where the guard now stands.
+\end{itemize}
+
+\begin{exercise}
+\begin{enumerate}
+  \item Add a test to the service that a session is still valid one second before
+    `SESSION_LIFETIME_SECS` and gone at exactly that second, then add the same boundary check for
+    `remove_expired_sessions` in the contract suite. Which test already covers part of this?
+  \item Implement a \emph{sliding} expiry: each time `session_user` succeeds and the session is
+    more than half used up, move `expires_at` forward. What new method does `SessionRepository`
+    need, and what does the web layer need to send so the browser's `Max-Age` follows along?
+\end{enumerate}
+\end{exercise}
+
+% ============================================================================
+\lesson{37}{Signing in from the web UI}{auth state on the client, a route guard, one global 401 handler, open redirects, TanStack Query cache}{feat(web): add the sign-in page and sign-out}
+
+After Lesson 36 the server refused every library request without a session, and the web UI had
+no way to get one: every page showed 401 errors. This lesson gives the browser a sign-in page, a
+way to know whether it is signed in, and a single place that reacts when it no longer is.
+
+\begin{note}[What the browser does not need to do]
+The session cookie is `HttpOnly`, so JavaScript can neither read nor write it. The browser stores
+it after `POST /api/login` and sends it with every later request by itself. During development
+the Vite dev server proxies `/api` to the Rust server, so the page and the API share one origin
+and the cookie flows without any CORS credentials setup. The UI code never touches the token.
+\end{note}
+
+\subsection{Who am I: signed out is data, not an error}
+
+The app asks `GET /api/me` once, through a TanStack Query hook:
+
+\begin{lstlisting}[language=TypeScript]
+export function useMe() {
+  return useQuery({
+    queryKey: keys.me,
+    queryFn: async () => {
+      try {
+        return await api.me()
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) return null
+        throw error
+      }
+    },
+    retry: false,
+    // Only a sign-in, a sign-out or a 401 changes it; see `queryClient.ts`.
+    staleTime: Infinity,
+    retryOnMount: false,
+  })
+}
+\end{lstlisting}
+
+The query has three outcomes, and they mean different things:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Server answer} & \textbf{\texttt{me}} & \textbf{What the app shows}\\
+\midrule
+200 \texttt{\{"username"\}} & data: the user & the app\\
+401 \texttt{unauthenticated} & data: \texttt{null} & the sign-in page\\
+no answer (server down) & error & the app, with its \enquote{can't reach the server} banner\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{why}
+Turning the 401 into `null` makes \enquote{signed out} an ordinary state the app can route on,
+while \enquote{server unreachable} stays an error. If both were errors, an offline server would
+show a sign-in form, and the librarian would type a correct password into a page that can never
+succeed, instead of seeing the real problem.
+\end{why}
+
+\subsection{The guard}
+
+Every app page sits inside `RequireSignIn`:
+
+\begin{lstlisting}[language=TypeScript]
+export function RequireSignIn({ children }: { children: ReactNode }) {
+  const me = useMe()
+  const location = useLocation()
+
+  // Asking the server who we are: show the empty background, not a flash of
+  // the app or of the sign-in page.
+  if (me.isPending) return <div aria-busy="true" className="h-screen bg-app" />
+
+  if (me.data === null) {
+    return <Navigate to={loginPath(location.pathname + location.search)} replace />
+  }
+  return children
+}
+\end{lstlisting}
+
+and the routes put the sign-in page outside it:
+
+\begin{lstlisting}[language=TypeScript]
+export const routes: RouteObject[] = [
+  { path: '/login', element: <LoginPage /> },
+  {
+    path: '/',
+    element: (
+      <RequireSignIn>
+        <AppShell />
+      </RequireSignIn>
+    ),
+    children: [ /* ... the pages ... */ ],
+  },
+]
+\end{lstlisting}
+
+\begin{why}
+The guard is a convenience, not the protection. Anyone can change JavaScript in their own browser
+and skip it; they would still get nothing, because the server checks the session on every
+library request (Lesson 36). The guard only spares a signed-out visitor a screen full of 401
+errors and takes them where they can fix it. Security lives on the server; the client only
+reflects it.
+\end{why}
+
+\subsection{One place that reacts to 401}
+
+A session can end while a page is open: it expires after 12 hours, or the account is removed.
+Rather than checking for 401 in every page, the app has one `QueryClient`, built in one function
+that both the real app and the tests use:
+
+\begin{lstlisting}[language=TypeScript]
+export function isSignedOut(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401 && error.code === 'unauthenticated'
+}
+
+export function createQueryClient({ retry = true }: { retry?: boolean } = {}) {
+  const signOutOn401 = (error: unknown) => {
+    if (isSignedOut(error)) client.setQueryData(keys.me, null)
+  }
+  const client: QueryClient = new QueryClient({
+    queryCache: new QueryCache({ onError: signOutOn401 }),
+    mutationCache: new MutationCache({ onError: signOutOn401 }),
+    defaultOptions: {
+      queries: {
+        staleTime: 30_000,
+        refetchOnWindowFocus: false,
+        // Retrying a 401 cannot help; retry other failures as TanStack does by default.
+        retry: retry ? (count, error) => !isSignedOut(error) && count < 3 : false,
+      },
+    },
+  })
+  return client
+}
+\end{lstlisting}
+
+Any query or mutation that gets `401 unauthenticated` sets `me` to `null`; the guard re-renders
+and redirects. The check reads the error \emph{code}, not only the status: a wrong password is also
+a 401, but with the code `invalid_credentials`, and a failed sign-in must not count as being signed
+out. This is the stable error code from Lesson 16 paying off again.
+
+\begin{without}
+Without the global handler, each page would need its own \enquote{if 401, go to login}, and the
+first page that forgot it would leave an expired session staring at a broken table. Without the
+retry rule, TanStack would retry each 401 three times, with growing delays, before giving up:
+seconds of spinners for an answer that cannot change.
+\end{without}
+
+\subsection{Signing in and out, and the cache}
+
+\begin{lstlisting}[language=TypeScript]
+const notMe = (query: Query) => query.queryKey[0] !== keys.me[0]
+
+export function useLogin() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (credentials: Credentials) => api.login(credentials),
+    onSuccess: (me) => {
+      client.removeQueries({ predicate: notMe })
+      client.setQueryData(keys.me, me)
+    },
+  })
+}
+
+export function useLogout() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.logout(),
+    onSettled: () => {
+      client.removeQueries({ predicate: notMe })
+      client.setQueryData(keys.me, null)
+    },
+  })
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{The cache is emptied on both sign-in and sign-out}, so books and loans fetched under
+    one account can never appear for the next person at the same computer.
+  \item \textbf{Sign-out uses \texttt{onSettled}}, not `onSuccess`: even if the request fails (the server
+    is down), the screen stops showing library data.
+  \item \textbf{Everything except \texttt{me} is removed, and \texttt{me} is updated in place.} The first version
+    called `removeQueries()` with no filter. The tests caught it: after signing out, the page never
+    changed. Removing the `me` entry detached the `useMe` already on screen. It kept watching the
+    removed entry, and `setQueryData` created a new one that nothing on screen was subscribed to.
+\end{itemize}
+
+The sidebar footer shows who is signed in and a sign-out button:
+
+\begin{lstlisting}[language=TypeScript]
+{me.data && (
+  <div className="flex items-center gap-2 rounded-md px-2 py-1.5">
+    <Avatar name={me.data.username} size={24} />
+    {/* ... the name, and "Librarian" ... */}
+    <button type="button" onClick={() => logout.mutate()} disabled={logout.isPending}
+      aria-label="Sign out" title="Sign out">
+      <LogOut size={16} aria-hidden />
+    </button>
+  </div>
+)}
+\end{lstlisting}
+
+\subsection{Coming back to the right page, safely}
+
+A signed-out visitor to `/books?book=3` is sent to `/login?next=%2Fbooks%3Fbook%3D3` and returns
+there after signing in. The `next` value comes from the URL, so anyone can write it, and it is
+checked before use:
+
+\begin{lstlisting}[language=TypeScript]
+export function safeNext(next: string | null): string {
+  if (!next || !next.startsWith('/')) return '/'
+  if (next.startsWith('//') || next.startsWith('/\\')) return '/'
+  return next
+}
+
+export function loginPath(wanted: string): string {
+  return wanted === '/' ? '/login' : `/login?next=${encodeURIComponent(wanted)}`
+}
+\end{lstlisting}
+
+\begin{why}
+Without the check, a phishing email could link to the \emph{real} Libris sign-in page with
+`next=https://evil.example/login`. The librarian signs in on the genuine page, is sent straight on
+to a copy that says \enquote{session expired, please sign in again}, and types the password into
+the attacker's form. This is an \term{open redirect}. Only paths inside the app are allowed.
+`//evil.example` starts with a slash but browsers read it as \enquote{another website, same scheme},
+and they treat `/\evil.example` the same way, so both are refused.
+\end{why}
+
+\subsection{The sign-in page}
+
+`LoginPage` sits outside the app shell, so it wraps itself in `ThemeProvider` to follow the light
+or dark choice. Its choices are small but deliberate:
+
+\begin{itemize}
+  \item \textbf{One generic message} (\enquote{Wrong username or password.}), matching the server,
+    which never says which part was wrong.
+  \item \textbf{The username stays, the password is cleared} after a failure, as people expect.
+  \item \textbf{The \texttt{autoComplete} hints} (`username`, `current-password`) let password managers fill the
+    form, which encourages long, unique passwords.
+  \item \textbf{Already signed in?} The page redirects to `next` at once, so a bookmarked sign-in
+    page does not ask twice.
+\end{itemize}
+
+\begin{lstlisting}[language=TypeScript]
+function failure(error: unknown): string {
+  if (error instanceof ApiError && error.code === 'invalid_credentials') {
+    // The server does not say which part was wrong, and neither do we.
+    return 'Wrong username or password.'
+  }
+  if (error instanceof ApiError && error.code === 'network_error') return error.message
+  return error instanceof Error ? error.message : String(error)
+}
+\end{lstlisting}
+
+\begin{note}[A bug found by counting requests: 35,899 in three seconds]
+With the server stopped, the first version of the guard stayed on its empty loading background
+for ever. A debugging probe that counted `fetch` calls showed why: \textbf{35,899 requests in
+3 seconds}. The cycle:
+\begin{enumerate}
+  \item `/me` fails (server down), so the guard shows the app.
+  \item The sidebar mounts and calls `useMe` too. By default TanStack Query \emph{retries a failed
+    query whenever a new component starts using it} (`retryOnMount`).
+  \item A retrying query with no data goes back to \enquote{pending}, so the guard hides the app
+    again, unmounting the sidebar.
+  \item The retry fails, the app mounts, the sidebar mounts, and the loop starts over.
+\end{enumerate}
+The fix is one line, `retryOnMount: false` on `useMe`: a failed \enquote{who am I} is retried by a
+sign-in or a reload, not by every component that mounts. A test now fails if the app sends more
+than a handful of requests while the server is down, and that test was proven by putting the bug
+back and watching it fail (see below).
+\end{note}
+
+\begin{compare}[Compared with other approaches]
+Many React tutorials keep a JWT in `localStorage` and attach it to each request by hand. Any script
+that runs on the page (a compromised npm package, an injected snippet) can read `localStorage` and
+copy the token to another machine. An `HttpOnly` cookie cannot be read by scripts at all, and the
+server can end it at once, which a stateless JWT cannot do before it expires. A Django or Flask
+app with server-rendered pages does what Libris does: a session cookie plus a server-side session
+table, and a redirect to the login view on every protected page.
+\end{compare}
+
+\subsection{How it is tested}
+
+\subsubsection{The test render starts signed in}
+`renderApp` uses the same `createQueryClient` as the app, so the tests exercise the real 401
+handling. By default it seeds `me` in the cache, so the shell renders at once, exactly as it does in
+the browser after the first `/me`; the 70 earlier front-end tests needed no change. Sign-in tests
+pass `signedIn: false` and go through the real `/me` request:
+
+\begin{lstlisting}[language=TypeScript]
+export function renderApp(path = '/', { signedIn: startSignedIn = true } = {}) {
+  const client = createQueryClient({ retry: false })
+  if (startSignedIn) client.setQueryData(keys.me, signedIn)
+  // ... render the router at `path`
+}
+\end{lstlisting}
+
+`mockApi` answers `/me` with `signedIn` (\texttt{\{username: 'librarian'\}}) unless a test overrides
+it, and `signedOut` is the server's real 401 body, \texttt{\{error: 'unauthenticated', ...\}}.
+
+\subsubsection{The sign-in flow, with a mock that remembers}
+A mock answer can be a function, so `POST /login` can flip the session that `/me` reports:
+
+\begin{lstlisting}[language=TypeScript]
+let session: unknown = signedOut
+const fetchMock = mockApi({
+  ...library,
+  '/me': () => session,
+  'POST /login': () => {
+    session = { username: 'alice' }
+    return session
+  },
+})
+const { router } = renderApp('/books', { signedIn: false })
+
+expect(await screen.findByRole('heading', { name: 'Sign in to Libris' })).toBeInTheDocument()
+expect(router.state.location.search).toBe('?next=%2Fbooks')
+await signIn(user, 'alice', PASSWORD)
+expect(await screen.findByRole('heading', { name: 'Books' })).toBeInTheDocument()
+\end{lstlisting}
+
+The seven tests in `LoginPage.test.tsx`, and what each proves:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.44\linewidth} X@{}}
+\toprule
+\textbf{Test} & \textbf{Proves}\\
+\midrule
+signed-out visitor goes to sign in, then back & the guard, \texttt{next}, the login request body\\
+wrong name or password & the generic message; username kept, password cleared\\
+never follows \texttt{next} to another website & \texttt{//evil.example} lands on the dashboard\\
+skips the form when already signed in & \texttt{/login?next=/members} goes to Members\\
+shows who is signed in, signs out & the sidebar footer, \texttt{POST /logout}, back to sign-in\\
+session runs out mid-visit & a 401 from \texttt{/books} redirects through the global handler\\
+offline: the app and its banner, not a form & the error branch of the guard, and at most a handful of requests\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{Unit tests for the pure helpers}
+`lib/auth.test.ts` checks `safeNext` against every rejected form (`null`, empty, a bare word,
+`https://`, `//`, `/\`) and that `loginPath` encodes the wanted page. Pure functions need no
+rendering at all, so these tests are instant and exhaustive.
+
+\subsubsection{The regression test, and checking that it checks}
+\begin{lstlisting}[language=TypeScript]
+const fetchMock = mockApi('offline')
+renderApp('/', { signedIn: false })
+expect(await screen.findByRole('alert')).toHaveTextContent("Can't reach the Libris server")
+// One attempt per query, not a retry loop.
+await new Promise((resolve) => setTimeout(resolve, 200))
+expect(fetchMock.mock.calls.length).toBeLessThan(20)
+\end{lstlisting}
+
+A test that passes proves little until you have seen it fail. So the fix was reverted for one run
+(`retryOnMount: true`): this test failed, the other six passed, and with the fix restored all
+seven passed. That is a hand-made \term{mutation test}: break the code on purpose, and check that
+the test notices.
+
+\subsubsection{The rest of the net}
+`npm run check` runs the type checker, the linter, Prettier and all 77 Vitest tests;
+`npm run build` proves the production bundle builds, as CI does on every pull request. The
+server side of sign-in keeps its own Rust tests from Lesson 36.
+
+\begin{exercise}
+When the global handler signs the browser out because a session ran out mid-visit, the sign-in page
+looks exactly as for a first visit. Make it say \enquote{Your session expired. Please sign in again.}
+in that case only. Where does the information have to travel from (the 401 handler, the guard, the
+redirect URL or router state), and how would you test it with `mockApi` and `renderApp`?
+\end{exercise}
+
+% ============================================================================
+\lesson{38}{API tokens}{bearer tokens, token prefixes, revocation, least privilege, safe HTTP methods}{feat(auth): add API tokens for scripts and agents}
+
+Sessions suit people: a browser shows a form, a librarian types a password, a cookie arrives.
+A backup script running at night, or an AI agent calling the API, has no browser and should not
+hold a password at all. Programs get an \term{API token} instead: a long random string that a
+person creates once, gives to the program, and can take back at any time.
+
+\begin{lstlisting}[style=plain,language={}]
+$ libris token create --user kala --name backup-script
+Created a token "backup-script" for kala. Copy it now: it is shown only this once.
+lbr_3f9a0c...e71b          (64 hex characters after the prefix)
+
+$ curl -H "Authorization: Bearer lbr_3f9a0c...e71b" localhost:3000/api/books
+\end{lstlisting}
+
+\subsection{The token: a name, an owner, a permission}
+
+\begin{lstlisting}
+pub struct ApiToken {
+    token_hash: String,
+    user: Username,
+    name: String,
+    read_only: bool,
+    /// Unix time (seconds) when it was created.
+    created_at: i64,
+}
+
+pub fn new(token_hash: impl Into<String>, user: Username, name: &str,
+           read_only: bool, created_at: i64) -> Result<Self, LibrisError> {
+    let name = name.trim();
+    let length = name.chars().count();
+    if length == 0 || length > MAX_TOKEN_NAME_LEN || name.chars().any(char::is_control) {
+        return Err(LibrisError::InvalidTokenName);
+    }
+    // ...
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{The name} (\enquote{backup-script}, \enquote{claude-agent}) is how people tell their
+    tokens apart, and how a token is revoked. It is unique per user, so \enquote{revoke alice's
+    ci token} always means exactly one token. Control characters are refused, because a name
+    with a line break would forge extra lines in `token list`.
+  \item \textbf{The owner} is a librarian account: a token acts \emph{as} that user, never as
+    some anonymous super-user.
+  \item \textbf{\texttt{read\_only}} is the permission, explained below.
+  \item \textbf{No token field}: like a session, the token itself is never stored, only its hash.
+\end{itemize}
+
+\subsection{Creating a token: shown once, stored as a hash}
+
+\begin{lstlisting}
+pub const API_TOKEN_PREFIX: &str = "lbr_";
+
+pub fn create_token(&mut self, user: &str, name: &str, read_only: bool, now: i64)
+    -> Result<String, LibrisError> {
+    let user = Username::new(user)?;
+    self.users.get_user(&user)?;          // only for an account that exists
+    let token = format!("{API_TOKEN_PREFIX}{}", new_token()?);
+    self.users.add_token(ApiToken::new(token_hash(&token), user, name, read_only, now)?)?;
+    Ok(token)
+}
+\end{lstlisting}
+
+The randomness (32 bytes from the operating system) and the SHA-256 hash are the same as for
+session tokens in Lesson 36, for the same reasons: 256 random bits cannot be guessed, so a fast
+hash is enough, and a copy of the database cannot be used to call the API.
+
+Because only the hash is stored, the token \emph{cannot} be shown again later: nobody has it but
+the person who just created it. That is why the CLI says \enquote{shown only this once}, and why
+`token list` shows names, owners and permissions but never a token. Losing a token is not a
+problem to solve: revoke it and create a new one.
+
+\subsubsection{Why the \texttt{lbr\_} prefix}
+\begin{itemize}
+  \item \textbf{Secret scanners.} GitHub, GitLab and many tools search commits and logs for
+    strings that look like credentials. A distinctive prefix lets a rule such as
+    \texttt{lbr\_[0-9a-f]\{64\}} spot a leaked Libris token, with no false alarms on ordinary hex.
+  \item \textbf{People.} Someone who finds \texttt{lbr\_...} in a config file knows at once what it
+    is and where to revoke it.
+  \item \textbf{Cheap rejection.} `token_access` turns away anything without the prefix before
+    hashing or touching the database.
+\end{itemize}
+
+\begin{lstlisting}
+pub fn token_access(&self, token: &str) -> Result<ApiToken, LibrisError> {
+    if !token.starts_with(API_TOKEN_PREFIX) {
+        return Err(LibrisError::Unauthenticated);
+    }
+    self.users
+        .get_token(&token_hash(token))?
+        .ok_or(LibrisError::Unauthenticated)
+}
+\end{lstlisting}
+
+\begin{compare}[In practice: GitHub]
+GitHub personal access tokens work the same way: a prefix (\texttt{ghp\_} for classic tokens,
+\texttt{github\_pat\_} for fine-grained ones), shown once at creation, revocable from the settings
+page, and fine-grained tokens can be limited to read-only access. Libris copies the design, at a
+smaller scale.
+\end{compare}
+
+\subsection{Storage: migration 4}
+
+\begin{lstlisting}[style=plain,language=SQL]
+CREATE TABLE api_tokens (
+    token_hash TEXT    NOT NULL PRIMARY KEY CHECK (length(token_hash) = 64),
+    user_name  TEXT    NOT NULL,
+    name       TEXT    NOT NULL,
+    read_only  INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    UNIQUE (user_name, name)
+) STRICT;
+\end{lstlisting}
+
+Two rules can refuse an `INSERT` here: the primary key (two equal hashes, which with 256 random
+bits never happens) and `UNIQUE (user_name, name)` (a user re-using a token name, which happens
+all the time). SQLite reports them with different extended codes, and `add_token` maps only the
+second one to the domain error:
+
+\begin{lstlisting}
+.map_err(|e| match &e {
+    // The UNIQUE (user_name, name) rule, not the primary key.
+    rusqlite::Error::SqliteFailure(failure, _)
+        if failure.extended_code.get() == ffi::SQLITE_CONSTRAINT_UNIQUE =>
+    {
+        LibrisError::DuplicateToken(token.user().clone(), token.name().to_string())
+    }
+    _ => storage(e),
+})?;
+\end{lstlisting}
+
+Mapping every constraint failure to \enquote{duplicate name} would be wrong in the same way Lesson
+33 warned about: a different failure must not read as a plausible but false answer.
+
+The trait follows the pattern of sessions: `add_token`, `get_token` by hash, `list_tokens` ordered
+by user then name, `remove_token(user, name)` and `remove_tokens_of(user)`. `remove_user` now
+deletes the user's sessions \emph{and} tokens before the account itself, so no credential outlives
+its owner.
+
+\subsection{Tokens do not expire}
+
+Sessions end after 12 hours, because a forgotten browser on a shared computer is a real risk.
+Tokens last until revoked, because a nightly script that stops working every few hours is useless.
+The trade-off: a leaked token stays valid until someone notices. The answers are the ones the rest
+of the lesson provides:
+
+\begin{itemize}
+  \item \textbf{Revocation is immediate.} `libris token revoke` deletes the row, and every Libris
+    process checks the shared database on each request, so the very next call fails.
+  \item \textbf{Read-only where possible}, so a leaked reporting token cannot change anything.
+  \item \textbf{One token per program}, so revoking one does not break the others, and
+    \textbf{rotation}: create the new token, switch the program over, revoke the old one.
+\end{itemize}
+
+\subsection{On the HTTP side: Authorization: Bearer}
+
+\begin{lstlisting}
+/// The bearer token from `Authorization: Bearer lbr_...`. `Some(None)` for
+/// an `Authorization` header that is not a bearer token at all.
+fn bearer_token(headers: &HeaderMap) -> Option<Option<String>> {
+    let value = headers.get(header::AUTHORIZATION)?;
+    Some(value.to_str().ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|token| token.trim().to_string()))
+}
+
+fn access<A>(auth: &AuthState<A>, headers: &HeaderMap) -> Result<Access, ApiError> {
+    if let Some(bearer) = bearer_token(headers) {
+        let token = bearer.ok_or(LibrisError::Unauthenticated)?;
+        let found = lock(auth).token_access(&token)?;
+        return Ok(Access { user: found.user().clone(), read_only: found.read_only() });
+    }
+    let token = session_token(headers).ok_or(LibrisError::Unauthenticated)?;
+    let user = lock(auth).session_user(&token, now())?;
+    Ok(Access { user, read_only: false })
+}
+\end{lstlisting}
+
+\enquote{Bearer} means \enquote{whoever bears (holds) this token is let in}: no password, no
+signature, just possession. The `Option<Option<String>>` keeps three cases apart: no header at all
+(`None`), a header that is not a bearer token (`Some(None)`, for example HTTP Basic), and a bearer
+token (`Some(Some(token))`).
+
+\subsubsection{An Authorization header is judged on its own}
+If a request carries an `Authorization` header, the session cookie is not even looked at. A
+broken token therefore fails at once, even in a browser that also has a valid cookie. Falling back
+to the cookie would hide the mistake: the script would seem to work while you test it in the same
+browser, then fail in production, or worse, run with your session's rights instead of the token's.
+
+\subsection{Least privilege: read-only tokens}
+
+\begin{lstlisting}
+pub async fn require_auth<A>(State(auth): State<AuthState<A>>, request: Request, next: Next)
+    -> Result<Response, ApiError> {
+    let access = access(&auth, request.headers())?;
+    // "Safe" methods (GET, HEAD, OPTIONS) only read, by the rules of HTTP.
+    if access.read_only && !request.method().is_safe() {
+        return Err(LibrisError::ReadOnlyToken.into());
+    }
+    Ok(next.run(request).await)
+}
+\end{lstlisting}
+
+\term{Least privilege}: give each program exactly the power its job needs. A reporting script only
+reads, so its token cannot lend, remove or mark anything lost, even if it leaks or the script has a
+bug.
+
+The check uses HTTP's own definition: the \term{safe methods} (GET, HEAD, OPTIONS) promise not to
+change anything on the server, and the Libris API keeps that promise, since every change is a
+POST or DELETE. So one line in the middleware covers every current and future route, with no list
+of \enquote{write endpoints} to keep up to date. The middleware was renamed from `require_session`
+to `require_auth`, since it now accepts both kinds of credentials.
+
+\begin{note}[401 or 403?]
+\textbf{401 Unauthorized} means \enquote{I don't know who you are}: no credentials, or bad ones.
+Signing in again may help. \textbf{403 Forbidden} means \enquote{I know who you are, and this is
+not allowed}: signing in again changes nothing. A read-only token trying to write gets 403
+\texttt{token\_read\_only}; a revoked or made-up token gets 401 \texttt{unauthenticated}.
+\end{note}
+
+`GET /api/me` also reports the permission, so a program can check what its token may do:
+\texttt{\{"username": "kala", "read\_only": true\}} (the field is left out for full access).
+
+\subsection{Leaks, not CSRF}
+
+Bearer tokens have the opposite risk profile from cookies:
+
+\begin{itemize}
+  \item \textbf{No CSRF risk.} A browser attaches cookies to requests by itself, which is what
+    CSRF abuses. It never adds an `Authorization` header on its own, so another website cannot
+    make your browser send your token.
+  \item \textbf{A real leak risk.} A token is just a string that ends up in places: shell history,
+    CI logs, a config file committed by mistake, a screenshot.
+\end{itemize}
+
+The CLI is built around that second risk. The token is printed to \textbf{stdout} and the warning
+to \textbf{stderr}, so a script can capture the token alone without it ever showing on screen:
+
+\begin{lstlisting}
+let token = accounts.create_token(&user, &name, read_only, now)?;
+// The warning goes to stderr, so `TOKEN=$(libris token create ...)`
+// captures the token alone.
+eprintln!(
+    "Created {} token {name:?} for {user}. Copy it now: it is shown only this once.",
+    if read_only { "a read-only" } else { "a" }
+);
+Ok(token)
+\end{lstlisting}
+
+\begin{compare}[In Python]
+A client sends the token the same way from any language. With `requests`:
+\texttt{requests.get(url, headers=\{"Authorization": f"Bearer \{token\}"\})}, with the token read
+from an environment variable, never written into the script itself.
+\end{compare}
+
+\begin{why}
+Programs need credentials that are separate from people's passwords, that each do one job, and
+that can be taken back without changing anyone's password. Named, revocable, optionally read-only
+tokens give exactly that, and storing only hashes keeps a database copy harmless.
+\end{why}
+
+\begin{without}
+Without tokens, every script would hold a librarian's password: changing it would break every
+script, a leak from any one of them would expose the whole account, and there would be no way to
+tell which program did what. Without read-only tokens, the reporting script that only ever reads
+could still remove books the day its token leaks.
+\end{without}
+
+\subsection{How it is tested}
+
+\subsubsection{Service unit tests}
+Five tests in `src/service/accounts.rs`, with the fixed `NOW` clock:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{60mm} X@{}}
+\toprule
+\textbf{Test} & \textbf{What it proves}\\
+\midrule
+\texttt{a\_\allowbreak token\_\allowbreak is\_\allowbreak shown\_\allowbreak once\_\allowbreak and\_\allowbreak only\_\allowbreak its\_\allowbreak hash\_\allowbreak is\_\allowbreak stored} & The token has the prefix and
+  68 characters; the listed record holds its hash, never the token.\\
+\texttt{a\_\allowbreak valid\_\allowbreak token\_\allowbreak names\_\allowbreak its\_\allowbreak user\_\allowbreak and\_\allowbreak permissions} & The lookup by token returns the owner
+  and the read-only flag.\\
+\texttt{anything\_\allowbreak but\_\allowbreak a\_\allowbreak live\_\allowbreak token\_\allowbreak is\_\allowbreak unauthenticated} & Empty, bare prefix, made-up, prefix
+  stripped, and revoked tokens are all refused alike.\\
+\texttt{token\_\allowbreak names\_\allowbreak are\_\allowbreak unique\_\allowbreak per\_\allowbreak user\_\allowbreak and\_\allowbreak must\_\allowbreak belong\_\allowbreak to\_\allowbreak a\_\allowbreak user} & Duplicate names fail
+  per user only; unknown users and unknown token names fail with their own errors.\\
+\texttt{removing\_\allowbreak a\_\allowbreak user\_\allowbreak revokes\_\allowbreak their\_\allowbreak tokens} & No token outlives its account.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The test of invalid tokens loops over several bad inputs with one assertion, so adding a new kind
+of bad token is one more string in the list:
+
+\begin{lstlisting}
+for bad in ["", "lbr_", unknown.as_str(), without_prefix.as_str()] {
+    assert_eq!(s.token_access(bad), Err(LibrisError::Unauthenticated), "{bad:?}");
+}
+s.revoke_token("alice", "reports").unwrap();
+assert_eq!(s.token_access(&token), Err(LibrisError::Unauthenticated));
+\end{lstlisting}
+
+\subsubsection{Contract tests on both stores}
+Three new rules in the account contract, run against `InMemoryStore` and `SqliteStore`:
+lookup by hash and listing by user then name, names unique per user (but shared across users),
+and revoking by name or by user. The SQLite run is what proves the `SQLITE_CONSTRAINT_UNIQUE`
+mapping, since the in-memory store checks uniqueness in plain Rust.
+
+\subsubsection{Unit test of the header parsing}
+\begin{lstlisting}
+assert_eq!(bearer_token(&headers), None);
+headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer lbr_abc"));
+assert_eq!(bearer_token(&headers), Some(Some("lbr_abc".to_string())));
+headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic dXNlcjpwdw=="));
+assert_eq!(bearer_token(&headers), Some(None));
+\end{lstlisting}
+
+\subsubsection{HTTP tests with tokens}
+The test app from Lesson 36 now also creates two tokens for the librarian, one read-write and one
+read-only. A `send_with` helper sends any `Authorization` header, with or without a cookie:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{60mm} X@{}}
+\toprule
+\textbf{Test} & \textbf{What it proves}\\
+\midrule
+\texttt{an\_\allowbreak api\_\allowbreak token\_\allowbreak works\_\allowbreak like\_\allowbreak a\_\allowbreak session} & GET and POST succeed with the token alone, and
+  \texttt{/api/me} names the owner.\\
+\texttt{a\_\allowbreak read\_\allowbreak only\_\allowbreak token\_\allowbreak reads\_\allowbreak but\_\allowbreak cannot\_\allowbreak change\_\allowbreak anything} & GET is 200; POST and DELETE are
+  403 \texttt{token\_read\_only}; the book is unchanged afterwards; \texttt{/api/me} says
+  \texttt{read\_only: true}.\\
+\texttt{a\_\allowbreak bad\_\allowbreak authorization\_\allowbreak header\_\allowbreak is\_\allowbreak refused\_\allowbreak even\_\allowbreak with\_\allowbreak a\_\allowbreak good\_\allowbreak cookie} & A made-up token,
+  a non-token bearer and HTTP Basic are all 401, although a valid session cookie came along.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{The CLI, through real processes}
+`api_tokens_are_managed_from_the_command_line` in `tests/processes.rs` runs the real binary:
+
+\begin{itemize}
+  \item stdout of `token create` is exactly the token (prefix, 68 characters), so a script can
+    capture it, and stderr carries the warning;
+  \item `token list` shows \texttt{alice, ci, read-only} and not the token;
+  \item every file in the data directory is scanned byte by byte: the token is nowhere on disk;
+  \item revoking works once and fails the second time, and the list is then empty.
+\end{itemize}
+
+\subsubsection{End to end with curl}
+A real `libris serve` on a scratch database, with a read-write and a read-only token created by
+the CLI:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X r@{}}
+\toprule
+\textbf{Token} & \textbf{Request} & \textbf{Answer}\\
+\midrule
+read-write & \texttt{GET /api/books} & 200\\
+read-write & \texttt{POST /api/books} (Dune) & 201\\
+read-only & \texttt{GET /api/books} & 200\\
+read-only & \texttt{POST /api/books/1/lost} & 403 \texttt{token\_read\_only}\\
+read-write, after \texttt{libris token revoke} & \texttt{GET /api/books} & 401 \texttt{unauthenticated}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The last row is the important one: the token was revoked by a \emph{separate CLI process} while
+the server kept running, and the server refused the very next request. No restart and no cache
+to clear, because both processes read the same SQLite file (Lesson 34).
+
+\begin{exercise}
+Add a `last_used_at` column (migration 5) that is updated each time a token is used, and show it in
+`token list`, so an unused token can be spotted and revoked. Before writing it, think about the
+cost: every authenticated request now also \emph{writes} to the database. What does that mean for
+the single-writer lock of Lesson 34, and would updating it at most once a minute per token be a
+good compromise?
+\end{exercise}
+
+% ============================================================================
+\lesson{39}{MCP over HTTP}{streamable HTTP transport, stateless JSON mode, per-request authorisation, DNS rebinding, tower services in axum}{feat(mcp): serve the MCP tools over HTTP behind token auth}
+
+Since Lesson 27 an AI agent can use Libris, but only as a child process on the same machine:
+`libris mcp` talks over stdin and stdout. This lesson serves the same 13 tools over HTTP at
+`/api/mcp`, behind the sign-in of Lessons 36 to 38. An agent on another machine can now connect
+with one command:
+
+\begin{lstlisting}[style=plain,language={}]
+claude mcp add --transport http libris https://libris.example/api/mcp \
+  --header "Authorization: Bearer lbr_..."
+\end{lstlisting}
+
+The tools, their descriptions and their rules are exactly the ones from Chapter 4. What is new is
+the road a request travels to reach them, and how the credential travels with it. That road is the
+main subject of this lesson: first as one diagram, then layer by layer.
+
+\subsection{One request, end to end}
+
+Every request to Libris, from a browser, a script or an AI agent, takes the same road through the
+same layers. The diagram follows the three kinds of client from the top to the database file and
+back. Red and amber boxes are the places where a request can be turned away.
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  every node/.style={inner sep=3pt},
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center},
+  main/.style={box,text width=96mm},
+  col/.style={box,text width=56mm},
+  hot/.style={box,draw=accent,fill=accentsoft},
+  client/.style={box,fill=cmpsoft,text width=45mm,minimum height=14mm},
+  store/.style={box,fill=cmpsoft},
+  stop/.style={box,draw=warn,fill=warnsoft,text width=24mm},
+  bad/.style={box,draw=red!70!black,fill=red!6,text width=24mm},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted},
+  exit/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=red!70!black},
+  exitw/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=warn},
+  lbl/.style={font=\sffamily\tiny,color=muted}]
+  % clients
+  \node[client] (b) at (-52mm,0) {\textbf{Browser}\\ \texttt{Cookie: libris\_session=...}};
+  \node[client] (s) at (0,0) {\textbf{Script} (curl)\\ \texttt{Authorization: Bearer lbr\_...}};
+  \node[client] (g) at (52mm,0) {\textbf{AI agent} (Claude Code)\\ \texttt{Authorization: Bearer lbr\_...}\\ \texttt{POST /api/mcp} \texttt{tools/call}};
+  % main column
+  \node[main] (dns) at (-8mm,-22mm) {\textbf{1} DNS lookup $\rightarrow$ TCP connection};
+  \node[main,below=3.5mm of dns] (tls) {\textbf{2} TLS handshake (HTTPS): certificate checked, keys agreed};
+  \node[main,below=3.5mm of tls] (http) {\textbf{3} HTTP request: method, path, \texttt{Host}, \texttt{Cookie} or \texttt{Authorization}, JSON body\\ \emph{all encrypted inside TLS}};
+  \node[main,below=3.5mm of http] (router) {\textbf{4} axum router: CORS $\rightarrow$ \texttt{/api} $\rightarrow$ route match};
+  \node[hot,text width=96mm,below=3.5mm of router] (auth) {\textbf{5} Auth middleware, on every request\\
+    \texttt{Authorization} header? judged alone: SHA-256 $\rightarrow$ \texttt{api\_tokens}\\
+    else \texttt{Cookie}: SHA-256 $\rightarrow$ \texttt{sessions} $\rightarrow$ still valid?};
+  \node[bad] (e401) at (66mm,0 |- auth) {\textbf{401} unauthenticated};
+  \draw[ar] (b.south) -- ($(dns.north)+(-30mm,0)$);
+  \draw[ar] (s.south) -- ($(dns.north)+(8mm,0)$);
+  \draw[ar] (g.south) -- ($(dns.north)+(40mm,0)$);
+  \draw[ar] (dns) -- (tls); \draw[ar] (tls) -- (http); \draw[ar] (http) -- (router); \draw[ar] (router) -- (auth);
+  \draw[exit] (auth.east) -- (e401.west);
+  \node[lbl,align=center,below=0.5mm of e401] {no credential,\\ unknown or expired};
+  % REST column
+  \path (auth.south) ++(0,-11mm) coordinate (forky);
+  \coordinate (restx) at (-44mm,0);
+  \coordinate (mcpx) at (22mm,0);
+  \node[col,anchor=north] (rest) at (forky -| restx) {\textbf{6a} REST route, e.g. \texttt{POST /api/books/2/damaged}};
+  \node[col,below=3.5mm of rest] (ro) {read-only token and \texttt{POST} or \texttt{DELETE}?};
+  \node[stop,text width=22mm] (e403) at ($(ro.south)+(-16mm,-9mm)$) {\textbf{403}\\ token\_read\_only};
+  \node[box,text width=28mm] (handler) at ($(ro.south)+(14mm,-9mm)$) {handler (Chapter 2)};
+  \draw[exitw] (ro.south -| e403) -- node[left,lbl]{yes} (e403.north);
+  \draw[ar] (ro.south -| handler) -- node[right,lbl]{no} (handler.north);
+  % MCP column
+  \node[col,anchor=north] (m1) at (forky -| mcpx) {\textbf{6b} \texttt{/api/mcp}: read-only? put the \texttt{ReadOnlyAccess} marker on the request};
+  \node[col,below=3.5mm of m1] (m2) {rmcp \texttt{Host} check (DNS rebinding)};
+  \node[col,below=3.5mm of m2] (m3) {parse the JSON-RPC message};
+  \node[col,below=3.5mm of m3] (m4) {new \texttt{LibrisServer} around the \textbf{shared} service};
+  \node[col,below=3.5mm of m4] (m5) {\texttt{list\_tools} / \texttt{call\_tool} filter by \texttt{read\_only\_hint}};
+  \node[stop,text width=17mm] (e4xx) at (68mm,0 |- m2) {\textbf{4xx}\\ foreign Host};
+  \node[bad,text width=17mm] (e32600) at (68mm,0 |- m5) {\textbf{-32600}\\ read-only};
+  \draw[ar] (m1) -- (m2); \draw[ar] (m2) -- (m3); \draw[ar] (m3) -- (m4); \draw[ar] (m4) -- (m5);
+  \draw[exitw] (m2.east) -- (e4xx.west);
+  \draw[exit] (m5.east) -- (e32600.west);
+  \draw[ar] (auth.south) ++(-36mm,0) -- (rest.north -| -44mm,0) node[pos=0.5,left,lbl]{REST};
+  \draw[ar] (auth.south) ++(30mm,0) -- (m1.north -| 22mm,0) node[pos=0.5,right,lbl]{MCP};
+  % merge
+  \path (m5.south) ++(0,-8mm) coordinate (svcy);
+  \coordinate (svcx) at (-8mm,0);
+  \node[store,text width=96mm,anchor=north] (svc) at (svcy -| svcx) {\textbf{7} \texttt{LibraryService} $\rightarrow$ transaction $\rightarrow$ \texttt{SqliteStore} $\rightarrow$ \texttt{libris.db} (WAL)};
+  \node[main,below=3.5mm of svc] (resp) {\textbf{8} Response, back up the same road and encrypted again:\\ status + JSON, or a JSON-RPC result or error; \texttt{Set-Cookie} on login};
+  \draw[ar] (handler.south) -- (handler.south |- svc.north);
+  \draw[ar] (m5.south) -- (m5.south |- svc.north);
+  \draw[ar] (svc) -- (resp);
+\end{tikzpicture}
+\end{center}
+
+The numbered steps below walk through the same diagram, with the code at each layer.
+
+\subsubsection{The three clients}
+Each kind of client keeps its credential in a different place, and that is the main difference
+between them:
+
+\begin{itemize}
+  \item \textbf{A browser} got a session cookie from `POST /api/login` (Lesson 36). The browser's
+    cookie jar stores it and attaches it to every request to the same site by itself. Page scripts
+    cannot read it (`HttpOnly`).
+  \item \textbf{A script} was given a token by `libris token create` (Lesson 38), usually through an
+    environment variable, and puts it in an `Authorization` header itself.
+  \item \textbf{An AI agent} (Claude Code) keeps the token in its MCP configuration, from the
+    `--header` option above, and sends it with every MCP request.
+\end{itemize}
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{24mm}
+  >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+ & \textbf{Session cookie} & \textbf{API token} & \textbf{stdio (\texttt{libris mcp})}\\
+\midrule
+Who uses it & A person in the web UI & Scripts, and agents over HTTP & An agent on the same machine\\
+How it travels & \texttt{Cookie} header, added by the browser & \texttt{Authorization: Bearer} header,
+  added by the program & No credential: stdin and stdout of a child process\\
+Where it is checked & \texttt{require\_auth}, every request & \texttt{require\_auth} or
+  \texttt{require\_auth\_for\_mcp}, every request & Nowhere: whoever runs the binary has the file\\
+Stored as & SHA-256 hash in \texttt{sessions} & SHA-256 hash in \texttt{api\_tokens} & Nothing\\
+Expiry & 12 hours & None & None\\
+Revocation & Sign out, or remove the user & \texttt{libris token revoke}, or remove the user & Stop
+  the process\\
+CSRF exposure & Yes, blocked by \texttt{SameSite=Strict} & None: browsers never add it by
+  themselves & None\\
+Read-only possible & No & Yes, \texttt{-{}-read-only} & No: all 13 tools\\
+Failure response & \texttt{401 unauthenticated} & \texttt{401}; \texttt{403} or JSON-RPC
+  \texttt{-32600} when read-only & Not applicable\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{1 and 2. DNS, TCP and TLS: what HTTPS adds}
+The client looks up the server's name (DNS), opens a TCP connection, and then runs the \term{TLS}
+handshake. HTTPS is simply HTTP spoken inside that TLS connection. TLS adds three things, and a
+credential depends on all of them:
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{24mm}
+  >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Property} & \textbf{Plain HTTP across a network} & \textbf{HTTPS}\\
+\midrule
+Encryption & Path, \texttt{Cookie} and \texttt{Authorization} headers and body cross the network
+  as readable text. Anyone in between (same Wi-Fi, any router on the way) can copy the token and
+  \emph{is you} until it expires or is revoked. & Everything after the handshake is unreadable on
+  the way: path, every header, body. Only the server's name and IP address stay visible.\\
+Server identity & Nothing proves who answers: a fake server can collect tokens. & A certificate
+  proves the server really is \texttt{libris.example}.\\
+Integrity & Requests and answers can be changed on the way. & Any change on the way is
+  detected.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Where TLS sits in each environment:
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{32mm}
+  >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Environment} & \textbf{TLS}\\
+\midrule
+Your machine (\texttt{127.0.0.1}) & None needed: the traffic never leaves the computer. Browsers
+  count \texttt{localhost} as secure, so the \texttt{Secure} cookie still works.\\
+The \texttt{Secure} cookie flag & The browser sends the session cookie only over HTTPS (or to
+  \texttt{localhost}), never over plain HTTP on a network.\\
+Fly.io (Lesson 42) & The platform's proxy holds the certificate and ends TLS; it forwards the
+  request to Libris over its private network. On the internet, every request is encrypted.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{3. The HTTP request}
+Inside the encrypted connection, the request is plain text. For the three clients:
+
+\begin{lstlisting}[style=plain,language={}]
+Browser:  GET /api/books HTTP/1.1
+          Host: libris.example
+          Cookie: libris_session=3f9a...            <- added by the browser
+
+Script:   POST /api/books/2/damaged HTTP/1.1
+          Host: libris.example
+          Authorization: Bearer lbr_9c1e...         <- added by the script
+          Content-Type: application/json
+
+          {}
+
+Agent:    POST /api/mcp HTTP/1.1
+          Host: libris.example
+          Authorization: Bearer lbr_7d20...         <- added by the agent
+          Content-Type: application/json
+          Accept: application/json, text/event-stream
+
+          {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+           "params": {"name": "mark_book_damaged", "arguments": {"book_id": 2}}}
+\end{lstlisting}
+
+Note the agent's request: an MCP call is always a `POST` with a JSON-RPC message in the body,
+whether the tool reads or writes. That detail decides how read-only tokens are handled below.
+
+\subsubsection{4. The axum router}
+The outermost layer is CORS (Lesson 19), which only matters for browsers calling from another
+origin. Then `nest("/api", ...)` and the route match pick where the request goes. Nothing here
+looks at the credential: an unknown URL is a 404 for everyone. The MCP endpoint is one more route,
+but a special one:
+
+\begin{lstlisting}
+// The MCP tools share the web API's service: one library, one lock.
+let mcp_tools = crate::mcp::http_service(state.clone());
+// ...
+// MCP over HTTP (Lesson 39): the same tools as `libris mcp`, for agents
+// on other machines, behind the same sign-in as the library.
+let mcp = Router::new()
+    .route_service("/mcp", mcp_tools)
+    .route_layer(middleware::from_fn_with_state(
+        auth_state,
+        auth::require_auth_for_mcp::<A>,
+    ));
+
+let api = public
+    .merge(library)
+    .merge(mcp)
+    .fallback(handlers::route_not_found);
+\end{lstlisting}
+
+`route` takes a handler, an `async fn` that axum calls with extractors. `route_service` takes a
+whole \term{tower service}: anything that turns a request into a response. rmcp's
+`StreamableHttpService` is such a service, with its own JSON-RPC parsing inside, so axum passes it
+the request as it is. Because axum, tower-http and rmcp all speak tower's `Service` trait, a
+complete MCP server plugs in like a single route, and the auth middleware wraps it like any other.
+
+\subsubsection{5. The auth middleware: the credential is checked here, every time}
+Both middlewares start with the same function from Lesson 38:
+
+\begin{lstlisting}
+fn access<A>(auth: &AuthState<A>, headers: &HeaderMap) -> Result<Access, ApiError>
+where
+    A: UserRepository + SessionRepository + TokenRepository,
+{
+    if let Some(bearer) = bearer_token(headers) {
+        let token = bearer.ok_or(LibrisError::Unauthenticated)?;
+        let found = lock(auth).token_access(&token)?;
+        return Ok(Access {
+            user: found.user().clone(),
+            read_only: found.read_only(),
+        });
+    }
+    let token = session_token(headers).ok_or(LibrisError::Unauthenticated)?;
+    let user = lock(auth).session_user(&token, now())?;
+    Ok(Access {
+        user,
+        read_only: false,
+    })
+}
+\end{lstlisting}
+
+\begin{enumerate}
+  \item An `Authorization` header is judged alone (script and agent). Otherwise the
+    `libris_session` cookie is used (browser).
+  \item The token or cookie value is hashed with SHA-256. The plain value is never stored and never
+    compared directly; it only lives in this request's memory.
+  \item The hash is looked up in SQLite: the `api_tokens` table for a bearer token, the `sessions`
+    table for a cookie. A session must also not be expired (12 hours).
+  \item The result is an `Access`: who it is, and whether the credential is read-only.
+\end{enumerate}
+
+Then the two middlewares differ in how they apply \enquote{read-only}:
+
+\begin{lstlisting}
+// In front of the REST library routes (require_auth):
+let access = access(&auth, request.headers())?;
+// "Safe" methods (GET, HEAD, OPTIONS) only read, by the rules of HTTP.
+if access.read_only && !request.method().is_safe() {
+    return Err(LibrisError::ReadOnlyToken.into());
+}
+Ok(next.run(request).await)
+
+// In front of /api/mcp (require_auth_for_mcp):
+let access = access(&auth, request.headers())?;
+if access.read_only {
+    request.extensions_mut().insert(crate::mcp::ReadOnlyAccess);
+}
+Ok(next.run(request).await)
+\end{lstlisting}
+
+\subsection{Authentication is re-proven on every request}
+
+The server remembers nothing about a client between two requests, apart from what is in the
+database. There is no \enquote{this connection is signed in} flag in memory. Four consequences
+follow, and each is a feature:
+
+\begin{itemize}
+  \item \textbf{Every request proves itself again}: the header is read, hashed and looked up, every
+    time.
+  \item \textbf{A revoked token fails on the very next request}, even while the server keeps
+    running (Lesson 38's end-to-end run revoked a token from the CLI in the middle).
+  \item \textbf{Restarts and extra server processes sign nobody out}: any process that can read
+    \texttt{libris.db} accepts the same cookies and tokens.
+  \item \textbf{The plain token never reaches storage}: it exists in the client, encrypted on the
+    network, and in one request's memory. The database holds only SHA-256 hashes.
+\end{itemize}
+
+\begin{without}
+A server that remembered \enquote{signed in} in memory would need every revocation to reach every
+running process, would sign everyone out on each deploy, and would keep a stolen session alive
+for as long as its connection stayed open.
+\end{without}
+
+\subsection{How the credential reaches the MCP tools}
+
+For REST, the HTTP method tells whether a request reads or writes, so a read-only token is stopped
+in the middleware with \texttt{403 token\_read\_only}. For MCP that rule cannot work: every call
+is a `POST`, so a read-only token would be refused even for `library_summary`. The decision has to
+be made per tool, deep inside rmcp, long after the middleware has finished. The diagram shows how
+the credential's verdict gets there:
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    text width=62mm,inner sep=3pt},
+  hot/.style={box,draw=accent,fill=accentsoft},
+  quiet/.style={box,fill=cmpsoft},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted},
+  head/.style={font=\sffamily\small\bfseries}]
+  \node[head] (h1) at (-38mm,0) {Over HTTP (\texttt{/api/mcp})};
+  \node[head] (h2) at (38mm,0) {Over stdio (\texttt{libris mcp})};
+  \node[box,below=3mm of h1] (a1) {HTTP request headers: \texttt{Authorization: Bearer lbr\_...}};
+  \node[hot,below=3.5mm of a1] (a2) {\texttt{require\_auth\_for\_mcp}: \texttt{access()} finds a read-only token};
+  \node[hot,below=3.5mm of a2] (a3) {\texttt{request.extensions} gets the \texttt{ReadOnlyAccess} marker};
+  \node[box,below=3.5mm of a3] (a4) {rmcp copies \texttt{http::request::Parts} into \texttt{RequestContext.extensions}};
+  \node[hot,below=3.5mm of a4] (a5) {\texttt{is\_read\_only(\&context)} $=$ true};
+  \node[box,below=3.5mm of a5] (a6) {\texttt{list\_tools}: 5 read-only tools\\ \texttt{call\_tool}: refuses a write tool (\texttt{-32600})};
+  \node[quiet,below=3mm of h2] (b1) {JSON-RPC on stdin, from the agent app that started the process};
+  \node[quiet,below=3.5mm of b1] (b2) {No HTTP request, so no \texttt{Parts} in the context};
+  \node[quiet,below=3.5mm of b2] (b3) {\texttt{is\_read\_only(\&context)} $=$ false};
+  \node[quiet,below=3.5mm of b3] (b4) {All 13 tools: whoever started the binary can open \texttt{libris.db} anyway (the trust boundary)};
+  \foreach \x/\y in {a1/a2,a2/a3,a3/a4,a4/a5,a5/a6,b1/b2,b2/b3,b3/b4} \draw[ar] (\x) -- (\y);
+\end{tikzpicture}
+\end{center}
+
+\begin{lstlisting}
+/// Put on an HTTP request by the web layer when it was made with a read-only
+/// API token. Such a request sees, and may call, only the read-only tools.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadOnlyAccess;
+
+fn is_read_only(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .extensions
+        .get::<Parts>()
+        .is_some_and(|parts| parts.extensions.get::<ReadOnlyAccess>().is_some())
+}
+
+/// Whether a tool may be used: everything, or with a read-only token only
+/// the tools marked `read_only_hint = true` (Lesson 29's annotations).
+fn allowed(tool: &Tool, read_only: bool) -> bool {
+    !read_only
+        || tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false)
+}
+
+async fn list_tools(/* ... */) -> Result<ListToolsResult, ErrorData> {
+    reject_cursor(request.as_ref())?;
+    let read_only = is_read_only(&context);
+    let tools = self
+        .tool_router
+        .list_all()
+        .into_iter()
+        .filter(|tool| allowed(tool, read_only))
+        .collect();
+    Ok(ListToolsResult::with_all_items(tools))
+}
+
+async fn call_tool(/* ... */) -> Result<CallToolResponse, ErrorData> {
+    let read_only = is_read_only(&context);
+    let permitted = self
+        .tool_router
+        .get(&request.name)
+        .is_some_and(|tool| allowed(tool, read_only));
+    if read_only && !permitted {
+        return Err(ErrorData::invalid_request(
+            format!("tool {} needs a token that may write; this token is read-only", request.name),
+            None,
+        ));
+    }
+    self.tool_router
+        .call(ToolCallContext::new(self, request, context))
+        .await
+}
+\end{lstlisting}
+
+\term{Extensions} are a typed map that travels with a request: any layer can put a value in, and
+any later layer can ask for a value of that type. They carry the verdict from the middleware to
+the tool without the two knowing about each other. A read-only agent does not even \emph{see} the
+eight write tools, so it will not try them; and if it calls one anyway, the call is refused before
+the tool runs.
+
+\subsection{Three design decisions}
+
+\subsubsection{Read-only through the tool annotations, not the HTTP method}
+Every MCP call is a `POST`, so the method says nothing about reading or writing. The tools already
+declare it: `read_only_hint = true` on the five reading tools, written in Lesson 29 so that agent
+apps could decide what needs confirmation. The same annotations now carry permissions too: one fact,
+used twice, so they cannot drift apart.
+
+\subsubsection{Stateless JSON mode}
+rmcp's Streamable HTTP transport can work in two ways. In \enquote{legacy session} mode it gives
+each client a session ID, keeps state for it in memory, and answers over a Server-Sent Events
+stream so it can also push messages later. In stateless mode each HTTP request is a complete MCP
+exchange, and with `json_response` the answer is a plain JSON body:
+
+\begin{lstlisting}
+pub fn http_service<S>(
+    service: Arc<Mutex<LibraryService<S>>>,
+) -> StreamableHttpService<LibrisServer<S>, LocalSessionManager>
+where
+    S: Store + Send + 'static,
+{
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true);
+    StreamableHttpService::new(
+        move || Ok(LibrisServer::shared(service.clone())),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    )
+}
+\end{lstlisting}
+
+The trade-off: Libris gives up server push (a tool cannot report progress or send notifications
+later). Its tools answer at once, so nothing is lost. In exchange, no MCP state lives in memory: a
+restarted server, or a second one behind the same address, answers the next request exactly as
+the first would have, the same property authentication has above.
+
+\subsubsection{One shared service}
+The factory closure builds a fresh `LibrisServer` for each request. That is cheap, because the
+server only holds a clone of the `Arc` around the \emph{same} `Mutex<LibraryService>` the REST
+routes use. One library, one lock, whichever door a request came through: a write through MCP is
+seen at once through the REST API, and the two can never disagree.
+
+\begin{without}
+Two separate services over the same database would each need their own locking, and the
+transactions of Lesson 32 would only protect each door from itself.
+\end{without}
+
+\subsection{DNS rebinding and the Host check}
+
+A web page on \texttt{evil.example} cannot read answers from your local Libris: the browser's
+same-origin rules stop it. \term{DNS rebinding} is the trick around that. The attacker's DNS first
+points \texttt{evil.example} at their own server, then re-points the same name at
+\texttt{127.0.0.1}. The page's script now talks to the server on your machine, while the browser
+still believes it is talking to \texttt{evil.example}, so every request carries
+`Host: evil.example`. Checking the `Host` header defeats the trick: a request for a name the server
+does not answer to is refused.
+
+rmcp does this check by default, accepting only loopback names (\texttt{localhost},
+\texttt{127.0.0.1}, \texttt{::1}), which is right while `libris serve` listens on
+\texttt{127.0.0.1}. When Lesson 42 gives Libris a public name, that name must be added to the
+allowed hosts, or every MCP request will be refused.
+
+\begin{note}[stdio stays as it was]
+`libris mcp` over stdio needs no token and gets every tool. That is deliberate: whoever can start
+the binary on the machine can also open \texttt{libris.db} directly, so a token would protect
+nothing. Authentication matters where a request crosses a network, which is exactly where HTTP
+comes in. (The server still introduces itself as version 1.3.0 until the version bump of this
+chapter's release, v2.0.0.)
+\end{note}
+
+\begin{compare}
+This is the same arrangement as a Python web app that mounts a separate ASGI or WSGI application
+under a prefix (Starlette's `Mount`, Flask's `DispatcherMiddleware`) with authentication middleware
+in front of it, passing the user along in `request.state`. In C++, think of a chain of request
+filters where each one can stop the request or attach data for the next.
+\end{compare}
+
+\subsection{How it is tested}
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{38mm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Test} & \textbf{What it proves}\\
+\midrule
+A probe, first & A throwaway test sent one raw \texttt{tools/list} through the router and printed
+  the answer: \texttt{200}, \texttt{application/json}, a plain JSON-RPC body, no event stream. That
+  decided how the helper reads responses; then the probe was deleted.\\
+Needs a sign-in & No credential on \texttt{/api/mcp}: \texttt{401 unauthenticated}, like every
+  REST route.\\
+Signed-in agent & A read-write token lists all 13 tools; \texttt{mark\_book\_damaged} through MCP
+  is then visible through \texttt{GET /api/books/2} (one shared service); a session cookie works
+  too.\\
+Read-only token & Exactly 5 tool names: \texttt{get\_book}, \texttt{library\_summary},
+  \texttt{list\_loans}, \texttt{list\_members}, \texttt{search\_books}. A read works; a write is a
+  JSON-RPC error mentioning \enquote{read-only}, and the book stays available.\\
+Foreign \texttt{Host} & \texttt{Host: evil.example} gets a client error, even with a valid
+  cookie.\\
+curl end to end & The real binary and server, with the results below.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The tests send JSON-RPC through the router with `oneshot`, with no network. The `mcp` helper lets
+each test choose the credential and the `Host`:
+
+\begin{lstlisting}
+async fn mcp(
+    app: &TestApp,
+    credential: Option<(&str, &str)>,
+    host: &str,
+    method: &str,
+    params: Value,
+) -> (StatusCode, Value) {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let mut request = Request::post("/api/mcp")
+        .header("host", host)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some((name, value)) = credential {
+        request = request.header(name, value);
+    }
+    // ... oneshot, then the status and the parsed JSON body
+}
+\end{lstlisting}
+
+The signed-in agent test is the one that checks the architecture rather than a feature: a write
+made through one door is read back through the other, which only passes if both share one
+`LibraryService`.
+
+The end-to-end run used the real binary: an account, a book, a read-write and a read-only token,
+then `libris serve` and plain JSON-RPC requests with curl.
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{46mm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Request} & \textbf{Result}\\
+\midrule
+No credentials & \texttt{401} \texttt{\{"error":"unauthenticated","message":"sign in first"\}}\\
+\texttt{initialize}, read-write token & \texttt{serverInfo}: name \texttt{libris}, version
+  \texttt{1.3.0}\\
+\texttt{tools/list} & 13 tools with the read-write token, 5 with the read-only token\\
+\texttt{mark\_book\_lost}, read-only token & JSON-RPC error \texttt{-32600}: \enquote{tool
+  mark\_book\_lost needs a token that may write; this token is read-only}\\
+\texttt{library\_summary}, read-write token & Works: \texttt{books: 1, available: 1, ...}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{exercise}
+Send a request to \texttt{/api/mcp} with a valid session cookie \emph{and} a made-up
+\texttt{Authorization: Bearer lbr\_...} header. Before running it, predict the answer. (Lesson
+38's rule decides: an \texttt{Authorization} header is judged alone, so the request fails with
+\texttt{401} even though the cookie is valid.) Then check your prediction with curl.
+\end{exercise}
+
+\subsubsection{Try it with Claude Code}
+
+\begin{lstlisting}[style=plain,language={}]
+libris user add kala                                     # if you have no account yet
+TOKEN=$(libris token create --user kala --name claude --read-only)
+libris serve                                             # in another terminal
+claude mcp add --transport http libris-http http://127.0.0.1:3000/api/mcp \
+  --header "Authorization: Bearer $TOKEN"
+claude mcp list                                          # libris-http: ... Connected
+\end{lstlisting}
+
+Ask it which tools it has (five), then ask it to mark a book lost and see how it explains the
+refusal. Create a read-write token, connect again, and compare.
+
+% ============================================================================
+\lesson{40}{The audit log}{identity threaded through every layer, Unit of Work earning its keep, append-only history, request extensions}{feat(service): record every change in an audit log}
+
+Lessons 35 to 39 taught the server to ask \emph{who} is calling. It still forgot the answer the
+moment the request ended. If a book turned up marked lost, nobody could say who marked it, when,
+or through which door. An \term{audit log} closes that gap: every change records who made it and
+when, and the record is written in the \emph{same transaction} as the change, so the two can
+never disagree.
+
+The run at the end of this lesson shows the whole idea in five lines, newest first:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Actor} & \textbf{Action} & \textbf{Subject}\\
+\midrule
+\texttt{kala (token "agent")} & \texttt{book.damaged} & \texttt{book 1 "Dune"}\\
+\texttt{kala (token "agent")} & \texttt{book.returned} & \texttt{book 1 "Dune" (loan 1)}\\
+\texttt{kala} & \texttt{book.lent} & \texttt{book 1 "Dune" to member 1 "Alice Perera" (loan 1)}\\
+\texttt{command line} & \texttt{member.added} & \texttt{member 1 "Alice Perera"}\\
+\texttt{command line} & \texttt{book.added} & \texttt{book 1 "Dune"}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The damaged book came through MCP over HTTP, the return through the REST API with the same token,
+the loan through the web UI with a session cookie, and the two additions from the command line.
+Four different doors, one log, and each line names the right person. Making that true is the
+real work of this lesson: the identity has to travel from the door all the way down to the
+database.
+
+\subsection{The domain: who, when and what}
+
+Four small types in `src/domain/event.rs` carry the idea. The first says who:
+
+\begin{lstlisting}
+/// Who made a change. Every write in the library names one, so the audit
+/// log can always answer "who did this?".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Actor {
+    /// A librarian signed in with a password (the web UI).
+    Librarian(Username),
+    /// A program using one of a librarian's API tokens.
+    Token { user: Username, token: String },
+    /// Someone running `libris` commands on the machine itself.
+    CommandLine,
+    /// An AI agent running `libris mcp` on the machine itself (stdio).
+    LocalAgent,
+}
+
+impl fmt::Display for Actor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Actor::Librarian(user) => write!(f, "{user}"),
+            Actor::Token { user, token } => write!(f, "{user} (token {token:?})"),
+            Actor::CommandLine => f.write_str("command line"),
+            Actor::LocalAgent => f.write_str("local MCP agent"),
+        }
+    }
+}
+\end{lstlisting}
+
+An enum, not a string, because the four cases really are different things: a token actor carries
+\emph{two} names (the person and the token), the local ones carry none. The `Display` impl is the
+one place that decides how each reads in the log, and its `match` has no wildcard, so a fifth
+kind of actor would not compile until someone decides how it reads.
+
+The second type says who \emph{and when}:
+
+\begin{lstlisting}
+/// Where a write comes from: who made it and when (Unix time, seconds).
+/// The service takes one with every write instead of reading the clock or
+/// guessing the user, so tests can say exactly who and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    actor: Actor,
+    at: i64,
+}
+\end{lstlisting}
+
+This is the same move as `today` in Lesson 5 and `now` in Lesson 36: the service never reads the
+clock. The edge (CLI, handler, tool) reads it once and passes it in. A test can then say
+\enquote{alice, at exactly 1\,800\,000\,060} and check the log line to the second.
+
+The third type names the eight kinds of change, each with a stable stored name:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Stored name} & \textbf{Written by} & \textbf{Subject, for example}\\
+\midrule
+\texttt{book.added} & \texttt{add\_book} & \texttt{book 7 "Dune"}\\
+\texttt{book.removed} & \texttt{remove\_book} & \texttt{book 7 "Dune"} (the title survives the book)\\
+\texttt{book.lost} & \texttt{mark\_book\_lost} & \texttt{book 7 "Dune"}\\
+\texttt{book.damaged} & \texttt{mark\_book\_damaged} & \texttt{book 7 "Dune"}\\
+\texttt{book.repaired} & \texttt{repair\_book} & \texttt{book 7 "Dune"}\\
+\texttt{member.added} & \texttt{add\_member} & \texttt{member 2 "Alice Perera"}\\
+\texttt{book.lent} & \texttt{lend\_book} & \texttt{book 7 "Dune" to member 2 "Alice Perera" (loan 3)}\\
+\texttt{book.returned} & \texttt{return\_book} & \texttt{book 7 "Dune" (loan 3)}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The fourth, `Event`, is one line of the log. Two choices in it matter:
+
+\begin{lstlisting}
+pub struct Event {
+    at: i64,
+    actor: String,
+    action: Action,
+    subject: String,
+}
+
+impl Event {
+    /// `subject` says what was changed, in words: `book 7 "Dune"`.
+    pub fn new(origin: &Origin, action: Action, subject: impl Into<String>) -> Self {
+        Self {
+            at: origin.at(),
+            actor: origin.actor().to_string(),
+            action,
+            subject: subject.into(),
+        }
+    }
+    // ...
+}
+\end{lstlisting}
+
+\begin{itemize}
+  \item \textbf{The actor is stored as text, not as a user ID.} If the account \texttt{alice} is
+    removed next year, her lines must still say \texttt{alice}. A foreign key would either block
+    the removal or lose the name. History records what was true at the time.
+  \item \textbf{The subject copies the title in.} A removed book's line still reads
+    \texttt{book 7 "Dune"}, not \texttt{book 7}. The same reasoning as Lesson 33's \enquote{loans
+    outlive a removed book}.
+\end{itemize}
+
+\subsection{Storage: part of the Store, on purpose}
+
+\begin{lstlisting}
+/// The audit log. Part of `Store`, so an event is written in the same
+/// transaction as the change it records: both are kept, or neither.
+pub trait EventRepository {
+    /// Appends one event.
+    fn add_event(&mut self, event: Event) -> Result<(), LibrisError>;
+
+    /// The newest `limit` events, newest first.
+    fn list_events(&self, limit: usize) -> Result<Vec<Event>, LibrisError>;
+}
+
+pub trait Store: BookRepository + MemberRepository + LoanRepository + EventRepository {
+    // transaction(...)
+}
+\end{lstlisting}
+
+Compare Lesson 35, where `UserRepository` was deliberately kept \emph{out} of `Store`. Accounts
+are not library data, and nothing writes a user and a book in one step. Events are the opposite:
+every library write must write one, inside the same transaction, and a transaction only spans
+what one `Store` holds. So the rule is not \enquote{small traits always} but \enquote{group what
+must change together}.
+
+There are only two methods. There is no \texttt{update\_event} and no \texttt{remove\_event}: the
+log is \term{append-only}. Code cannot rewrite history because the trait offers no way to.
+
+Each store implements it in its own way:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Store} & \textbf{How events are kept}\\
+\midrule
+\texttt{InMemoryStore} & A \texttt{Vec<Event>}, oldest first. Rollback comes free: the snapshot
+  clone of Lesson 32 includes the vector.\\
+\texttt{JsonStore} & The same vector in memory, saved to \texttt{events.json} (oldest first), and
+  included in the save at the end of a transaction.\\
+\texttt{SqliteStore} & An \texttt{events} table (migration 5), read with \texttt{ORDER BY id DESC
+  LIMIT ?1}.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{lstlisting}[style=plain,language={}]
+-- 5: the audit log. AUTOINCREMENT never reuses an id, so ids always
+-- grow in the order events happened, even after rows are deleted.
+CREATE TABLE events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    actor   TEXT    NOT NULL,
+    action  TEXT    NOT NULL,
+    subject TEXT    NOT NULL
+) STRICT;
+\end{lstlisting}
+
+Why sort by `id` and not by `at`? Two events in the same second have the same `at`, and a clock
+can be set back. The id is the true order in which the database accepted them. Plain
+\texttt{INTEGER PRIMARY KEY} may reuse the highest id after a delete; `AUTOINCREMENT` promises
+never to, so the order stays honest even if someone deletes rows by hand.
+
+\subsection{The service: every write is now a unit of work}
+
+Every write method gained an `origin` parameter and records its event. Even the simplest write
+is now two writes, so it runs in a transaction:
+
+\begin{lstlisting}
+pub fn add_book(&mut self, origin: &Origin, book: Book) -> Result<(), LibrisError> {
+    self.store.transaction(|store| {
+        let subject = book_subject(&book);
+        store.add_book(book)?;
+        store.add_event(Event::new(origin, Action::BookAdded, subject))
+    })
+}
+\end{lstlisting}
+
+`lend_book` becomes three writes in one transaction:
+
+\begin{lstlisting}
+let subject = format!(
+    "{} to {} (loan {loan_id})",
+    book_subject(&book),
+    member_subject(&member)
+);
+store.update_book(book)?;
+store.add_loan(loan)?;
+store.add_event(Event::new(origin, Action::BookLent, subject))?;
+Ok(loan_id)
+\end{lstlisting}
+
+\usetikzlibrary{backgrounds}
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    minimum height=8mm,text width=28mm},
+  tx/.style={draw=accent,fill=accentsoft,rounded corners=3pt,line width=0.7pt},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted},
+  bad/.style={-{Stealth[length=1.8mm]},line width=0.6pt,color=red!70!black},
+  good/.style={-{Stealth[length=1.8mm]},line width=0.6pt,color=good}]
+  \node[box,fill=cmpsoft] (begin) at (0,0) {\texttt{BEGIN IMMEDIATE}\\ (write lock taken)};
+  \node[box,right=6mm of begin] (w1) {\texttt{update\_book}\\ book 1: Borrowed};
+  \node[box,right=4mm of w1] (w2) {\texttt{add\_loan}\\ loan 1};
+  \node[box,right=4mm of w2,draw=accent] (w3) {\texttt{add\_event}\\ \texttt{book.lent}, by kala};
+  \begin{scope}[on background layer]
+    \node[tx,fit=(w1)(w2)(w3),inner sep=4mm,label={[font=\sffamily\scriptsize\bfseries,
+      color=accentdark]above:one transaction}] (frame) {};
+  \end{scope}
+  \node[box,fill=goodsoft,draw=good,below=12mm of w2] (commit) {\texttt{COMMIT}\\ all three kept};
+  \node[box,fill=red!6,draw=red!70!black,below=12mm of w3] (rollback) {\texttt{ROLLBACK}\\ none kept, no event};
+  \draw[ar] (begin) -- (w1);
+  \draw[ar] (w1) -- (w2);
+  \draw[ar] (w2) -- (w3);
+  \draw[good] (w2.south) ++(0,-4mm) -- (commit.north) node[midway,left,color=good] {all succeed};
+  \draw[bad] (w3.south) ++(0,-4mm) -- (rollback.north) node[midway,right,color=red!70!black] {any fails};
+\end{tikzpicture}
+\end{center}
+
+\begin{why}
+The Unit of Work from Lesson 32 earns its keep here. Without one transaction around the change
+and its event, two lies become possible: a change with no event (the write succeeded, the log
+write failed), or an event for a change that never happened (the order reversed). A log that can
+lie is worse than no log, because people trust it.
+\end{why}
+
+Two helpers decide how a book and a member are named, so every line spells them the same way:
+
+\begin{lstlisting}
+/// How the audit log names a book: `book 7 "Dune"`. The title is copied in,
+/// so the line still reads correctly after the book is removed.
+fn book_subject(book: &Book) -> String {
+    format!("book {} {:?}", book.id(), book.title())
+}
+\end{lstlisting}
+
+And `change_book` (Lesson 18) now returns the changed book, so marking lost, marking damaged and
+repairing can name it in their event without a second read.
+
+A refused change records nothing, automatically: the domain rule fails before `add_event` runs,
+the closure returns `Err`, and the transaction rolls back whatever it had done.
+
+\subsection{Copying the log along}
+
+`copy_all` (Lesson 34) now carries events too, so `libris export` makes a backup with its
+history and `libris import` restores it:
+
+\begin{lstlisting}
+// Newest first from the store; added back oldest first, so the copy
+// keeps the order things happened in.
+let mut events = from.list_events(usize::MAX)?;
+events.reverse();
+\end{lstlisting}
+
+The \enquote{target must be empty} rule now includes the log: copying into a store that already
+has history would interleave two histories.
+
+\subsection{Threading the identity through every layer}
+
+The service needs an `Origin` with every write. Each door must work out who is calling and hand
+that down. This is the part that touched almost every file.
+
+\begin{center}
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  box/.style={draw=rule,line width=0.6pt,rounded corners=2pt,fill=white,align=center,
+    minimum height=9mm},
+  door/.style={box,fill=cmpsoft,text width=30mm},
+  lane/.style={box,text width=30mm},
+  core/.style={box,draw=accent,fill=accentsoft,text width=118mm},
+  ar/.style={-{Stealth[length=1.8mm]},line width=0.55pt,color=muted}]
+  % four lanes
+  \node[door] (web) at (0,0) {\textbf{Web / REST}\\ cookie or bearer token};
+  \node[door] (mh) at (40mm,0) {\textbf{MCP over HTTP}\\ bearer token};
+  \node[door] (cli) at (80mm,0) {\textbf{CLI}\\ \texttt{libris lend ...}};
+  \node[door] (st) at (120mm,0) {\textbf{MCP over stdio}\\ \texttt{libris mcp}};
+  \node[lane,below=6mm of web] (wa) {\texttt{require\_auth}\\ checks the credential};
+  \node[lane,below=6mm of mh] (ma) {\texttt{require\_auth\_for\_mcp}\\ checks the credential};
+  \node[lane,below=6mm of cli] (ca) {\texttt{main}: no credential\\ (you are at the machine)};
+  \node[lane,below=6mm of st] (sa) {no HTTP request\\ at all};
+  \node[lane,below=6mm of wa] (we) {\texttt{Actor} put in the\\ request extensions};
+  \node[lane,below=6mm of ma] (me) {\texttt{Actor} put in the\\ request extensions};
+  \node[lane,below=6mm of ca] (ce) {\texttt{Actor::CommandLine}};
+  \node[lane,below=6mm of sa] (se) {\texttt{Actor::LocalAgent}\\ (fallback)};
+  \node[lane,below=6mm of we] (wh) {handler:\\ \texttt{Extension<Actor>}};
+  \node[lane,below=6mm of me] (mt) {tool: \texttt{Extensions}\\ $\rightarrow$ HTTP \texttt{Parts}};
+  \node[lane,below=6mm of ce] (cx) {\texttt{execute(..., \&origin)}};
+  \node[lane,below=6mm of se] (sx) {tool: no \texttt{Parts}};
+  \node[core,below=8mm of $(wh.south)!0.5!(sx.south)$] (origin) {\texttt{Origin::new(actor, now)} $\rightarrow$
+    \texttt{LibraryService} write $\rightarrow$ transaction \{ change + \texttt{add\_event} \} $\rightarrow$
+    \texttt{libris.db}};
+  \foreach \a/\b in {web/wa,wa/we,we/wh,mh/ma,ma/me,me/mt,cli/ca,ca/ce,ce/cx,st/sa,sa/se,se/sx}
+    \draw[ar] (\a) -- (\b);
+  \foreach \n in {wh,mt,cx,sx}
+    \draw[ar] (\n.south) -- (\n.south |- origin.north);
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Door} & \textbf{Actor} & \textbf{In the log}\\
+\midrule
+Web UI, session cookie & \texttt{Actor::Librarian} & \texttt{kala}\\
+REST API, API token & \texttt{Actor::Token} & \texttt{kala (token "agent")}\\
+MCP over HTTP, API token & \texttt{Actor::Token} & \texttt{kala (token "agent")}\\
+Command line & \texttt{Actor::CommandLine} & \texttt{command line}\\
+MCP over stdio & \texttt{Actor::LocalAgent} & \texttt{local MCP agent}\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsubsection{The command line}
+
+`main` builds the origin once, from the clock:
+
+\begin{lstlisting}
+let now = chrono::Local::now();
+// Someone at this machine's command line: the audit log says so.
+let origin = Origin::new(Actor::CommandLine, now.timestamp());
+commands::execute(&mut service, command, &origin, now.date_naive())
+\end{lstlisting}
+
+\subsubsection{The web API}
+
+The sign-in middleware already knew who was calling (Lesson 38's `access`). Now it also says so,
+by putting the actor on the request:
+
+\begin{lstlisting}
+let access = access(&auth, request.headers())?;
+if access.read_only && !request.method().is_safe() {
+    return Err(LibrisError::ReadOnlyToken.into());
+}
+// Handlers that change something read this, for the audit log.
+request.extensions_mut().insert(access.actor);
+Ok(next.run(request).await)
+\end{lstlisting}
+
+\term{Request extensions} are a type-keyed map that travels with one request: whoever inserts a
+value of type `Actor` can be found by whoever asks for type `Actor` later. A write handler asks
+with axum's `Extension` extractor:
+
+\begin{lstlisting}
+pub async fn mark_lost<S>(
+    State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
+    AppPath(id): AppPath<u32>,
+) -> Result<Json<BookDto>, ApiError>
+// ...
+    service.mark_book_lost(&origin(actor), BookId(id))?;
+\end{lstlisting}
+
+A handler cannot run without the actor: the middleware is the only way in, and it always inserts
+one. If someone added a write route outside the protected router, `Extension<Actor>` would be
+missing and axum would answer \texttt{500}, loudly, rather than writing an unattributed change.
+
+\subsubsection{MCP over HTTP and over stdio}
+
+Lesson 39 already passed a marker from the middleware to the tools; the actor travels the same
+way. The tools ask for rmcp's `Extensions`, which hold the HTTP request's `Parts`:
+
+\begin{lstlisting}
+fn origin(extensions: &Extensions) -> Origin {
+    let actor = extensions
+        .get::<Parts>()
+        .and_then(|parts| parts.extensions.get::<Actor>())
+        .cloned()
+        .unwrap_or(Actor::LocalAgent);
+    Origin::new(actor, chrono::Utc::now().timestamp())
+}
+
+async fn mark_book_lost(
+    &self,
+    Parameters(args): Parameters<BookRef>,
+    extensions: Extensions,
+) -> Result<Json<BookView>, String> {
+    let by = origin(&extensions);
+    self.change_book(args.book_id, |s, id| s.mark_book_lost(&by, id))
+}
+\end{lstlisting}
+
+Over stdio there is no HTTP request, so no `Parts`, so the actor is `LocalAgent`. That is the
+same trust boundary as before: whoever started `libris mcp` on this machine.
+
+\begin{note}[Why Extensions and not RequestContext]
+A tool could also take the whole `RequestContext`. But the MCP tests call tools directly, and a
+`RequestContext` needs a live connection to a client (a \enquote{peer}) to build. `Extensions`
+is a plain map: a test passes `Extensions::default()`, which means exactly \enquote{called as
+over stdio}. Choosing the smallest input that carries what you need keeps code testable.
+\end{note}
+
+\subsection{Reading the log}
+
+There are four ways to read it, one per door:
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Where} & \textbf{What it gives}\\
+\midrule
+\texttt{libris activity [--limit N]} & One line per change, local time:
+  \texttt{2026-12-12 20:38  kala  book.lent  book 1 "Dune" to ...}\\
+\texttt{GET /api/events?limit=N} & JSON, newest first; \texttt{limit} defaults to 20 and is
+  clamped to 1--200; \texttt{at} is RFC 3339 in UTC, such as \texttt{2026-12-12T09:30:00Z}.\\
+MCP tool \texttt{recent\_activity} & The 14th tool, read-only, so a read-only token sees it too
+  (now six read-only tools). For questions like \enquote{who marked this book lost?}.\\
+Dashboard & A \enquote{Recent activity} card with the last eight changes.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The dashboard card uses a new `useEvents(8)` query. It needs no refresh code of its own: since
+Lesson 23 every successful write invalidates every cached query, so the card updates by itself
+after any change in the UI. Two small pure helpers in `web/src/lib/activity.ts` turn an event
+into a sentence, \enquote{kala lent book 1 "Dune" ... 5 min ago}:
+
+\begin{lstlisting}[language=TypeScript]
+/** What each action reads as after the actor: "alice lent ...". */
+const VERBS: Record<string, string> = {
+  'book.added': 'added',
+  'book.lost': 'marked lost',
+  'book.lent': 'lent',
+  // ...
+}
+
+export function verb(action: string): string {
+  return VERBS[action] ?? action
+}
+\end{lstlisting}
+
+An action the UI does not know yet is shown as it is, so an older UI against a newer server
+degrades to \texttt{book.teleported} rather than an empty line. The shared `Card` component's
+\enquote{View all} link became optional, because the log has no page of its own yet.
+
+\subsection{Design trade-offs}
+
+\begin{itemize}
+  \item \textbf{A parameter on every write.} It is explicit and the compiler finds every call
+    site. Two alternatives were rejected. A mutable \enquote{current actor} field on the shared
+    service would leak between requests: the service sits behind one `Mutex`, and a handler that
+    forgot to set it would sign its change with the previous caller's name. A default actor
+    (\enquote{unknown}) would compile everywhere and silently hide missing attribution.
+  \item \textbf{Append-only, not tamper-proof.} No code path edits or deletes an event, but anyone
+    with the database file can still run \texttt{DELETE FROM events}. Making tampering
+    \emph{detectable} needs a hash chain (each event stores the hash of the previous one) or
+    sending events to a system the server cannot write back to. See the exercise.
+  \item \textbf{Who did what is personal data.} The log names people and what they did. A real
+    deployment needs a retention rule (how long lines are kept) and limits on who may read it.
+    Today any signed-in librarian can.
+\end{itemize}
+
+\begin{without}
+Without the log, \enquote{who marked Dune lost?} has no answer. Without the shared transaction,
+the log can claim changes that never happened or miss ones that did. Without threading the actor
+from the door, every line would say \enquote{server}, which is true of every change and so tells
+you nothing.
+\end{without}
+
+\begin{compare}
+Django apps often get this from a package (such as django-simple-history) that hooks into model
+saves and reads the user from a thread-local request. That works because Django handles one
+request per thread at a time. In an async Rust server, many requests share one thread, so a
+thread-local \enquote{current user} would mix them up. Passing the identity explicitly, and
+carrying it in request extensions, is the async-safe version of the same idea.
+\end{compare}
+
+\subsection{How it is tested}
+
+The refactor touched about 150 call sites. Most were edited mechanically: a small script added
+`&by()` to every service call in the tests (`by()` returns a fixed `Origin`), and
+`Extensions::default()` to every direct tool call. The compiler then listed every call that was
+still missing an argument, so nothing could be forgotten. That is the payoff of the explicit
+parameter: the type checker is the checklist.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Level} & \textbf{What it proves}\\
+\midrule
+Domain unit tests & Actors read naturally (\texttt{alice (token "ci")}); every action name
+  round-trips through its stored text; an event takes who and when from its origin.\\
+Service tests & Every write records who, what and when, in order, with the exact subject text
+  (\texttt{book 1 "Dune" to member 1 "Alice" (loan 1)}); a refused change records nothing; a
+  failed write (\texttt{FailingStore} breaking \texttt{add\_loan}) leaves neither the change nor
+  its event.\\
+Contract tests ($\times$3 stores) & Events are listed newest first up to a limit; a failed
+  transaction undoes its events too.\\
+Transfer round trip & In memory $\rightarrow$ SQLite $\rightarrow$ JSON $\rightarrow$ in memory now
+  compares the events as well.\\
+Web tests & One change by session cookie, one by token over REST, one by token over MCP: the log
+  names each correctly, newest first, with UTC times; \texttt{GET /api/events} needs a sign-in.\\
+MCP test & \texttt{recent\_activity} lists changes newest first; a tool called directly (as over
+  stdio) is recorded as \texttt{local MCP agent}.\\
+CLI process test & \texttt{libris activity} prints two lines, newest first, each naming
+  \texttt{command line}.\\
+Import/export test & \texttt{events.json} survives the round trip byte for byte.\\
+Front-end tests & The card lists who did what, newest first, with \enquote{5 min ago} and
+  \enquote{2 h ago}; an empty log says \enquote{No changes yet.}; \texttt{verb} and
+  \texttt{timeAgo} have unit tests of their own.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The service test that pins the whole behaviour:
+
+\begin{lstlisting}
+#[test]
+fn a_failed_write_leaves_neither_the_change_nor_its_event() {
+    let mut s = failing_service();
+    let before = s.recent_events(100).unwrap().len();
+    s.store.fail_on = Some(FailOn::AddLoan);
+    assert!(s.lend_book(&by(), BookId(1), MemberId(1), date(2026, 1, 1)).is_err());
+    assert_eq!(s.recent_events(100).unwrap().len(), before);
+}
+\end{lstlisting}
+
+After the lesson the counts are 203 library tests, 109 binary tests, 3 + 2 + 9 integration tests,
+1 doc test and 83 front-end tests.
+
+The end-to-end run started a real server and made one change through each door: two additions
+from the CLI, a loan through the web API with a session cookie, a return through the REST API
+with a token, and a damage report through MCP over HTTP with the same token. Then it read the
+log back through \texttt{GET /api/events} and through \texttt{libris activity}. Both showed the
+five lines in the table at the start of this lesson.
+
+\begin{exercise}
+Make the log tamper-evident. Add a \texttt{hash} column (migration 6): each event stores
+SHA-256 of the previous event's hash plus its own fields. Then add
+\texttt{libris activity --verify}, which walks the chain from the oldest event and reports the
+first line whose hash does not match. Delete a row with \texttt{sqlite3} and watch
+\texttt{--verify} find the gap. What can an attacker who controls the database file still do,
+and what would stop that? (Hint: send each new hash somewhere they cannot write.)
+\end{exercise}
+
+% ============================================================================
+\section{What comes next}
+
+The rest of the plan puts the server online: a container, a first deployment, then operations.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Lesson} & \textbf{Topic} & \textbf{What it adds}\\
+\midrule
+41 & Container & A multi-stage Dockerfile: build the UI, build the binary, run as non-root.\\
+42 & First deploy & Fly.io with a persistent volume for the database, health checks and HTTPS.\\
+43 & Operations & Deploy on tag from CI, backups with \texttt{VACUUM INTO}, logs and a security
+  checklist.\\
+\bottomrule
+\end{tabularx}
+\end{center}

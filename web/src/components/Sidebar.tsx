@@ -3,6 +3,7 @@ import {
   BookOpen,
   Clock,
   LayoutDashboard,
+  LogOut,
   type LucideIcon,
   Moon,
   Search,
@@ -11,8 +12,10 @@ import {
 } from 'lucide-react'
 import { NavLink } from 'react-router'
 
-import { useBooks, useHealth, useLoans, useMembers, useOverdue } from '../hooks/queries'
+import { useLogout } from '../hooks/mutations'
+import { useBooks, useHealth, useLoans, useMe, useMembers, useOverdue } from '../hooks/queries'
 import { useTheme } from '../hooks/useTheme'
+import { Avatar } from './Avatar'
 
 function NavItem({
   to,
@@ -48,6 +51,8 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const loans = useLoans()
   const overdue = useOverdue()
   const health = useHealth()
+  const me = useMe()
+  const logout = useLogout()
   const { theme, toggle } = useTheme()
 
   const openLoans = loans.data?.filter((loan) => loan.return_date === null).length
@@ -95,6 +100,25 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
           {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
           {theme === 'dark' ? 'Light mode' : 'Dark mode'}
         </button>
+        {me.data && (
+          <div className="flex items-center gap-2 rounded-md px-2 py-1.5">
+            <Avatar name={me.data.username} size={24} />
+            <div className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate text-[13px] font-medium">{me.data.username}</span>
+              <span className="text-xs text-fg-subtle">Librarian</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => logout.mutate()}
+              disabled={logout.isPending}
+              aria-label="Sign out"
+              title="Sign out"
+              className="grid size-7 place-items-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
+            >
+              <LogOut size={16} aria-hidden />
+            </button>
+          </div>
+        )}
         <div className="flex items-center gap-2 px-2 py-1.5 text-xs text-fg-subtle">
           <span
             className={`size-2 rounded-full ${health.isError ? 'bg-danger' : health.data ? 'bg-success' : 'bg-line-strong'}`}

@@ -1,8 +1,9 @@
 //! Copying a whole library from one store to another. `libris import`
 //! copies JSON files into the database; `libris export` copies the database
-//! out to JSON files (for backups, or to read and diff by hand).
+//! out to JSON files (for backups, or to read and diff by hand). The audit
+//! log goes along: a backup without its history would be incomplete.
 
-use super::{BookRepository, LoanRepository, MemberRepository, Store};
+use super::{BookRepository, EventRepository, LoanRepository, MemberRepository, Store};
 use crate::domain::error::LibrisError;
 
 /// How much was copied.
@@ -11,6 +12,8 @@ pub struct Copied {
     pub books: usize,
     pub members: usize,
     pub loans: usize,
+    /// Lines of the audit log.
+    pub events: usize,
 }
 
 /// Copies every book, member and loan from `from` into `to`, keeping their
@@ -24,22 +27,28 @@ pub struct Copied {
 /// `Store`: any combination of stores works, in either direction.
 pub fn copy_all<F, T>(from: &F, to: &mut T) -> Result<Copied, LibrisError>
 where
-    F: BookRepository + MemberRepository + LoanRepository,
+    F: BookRepository + MemberRepository + LoanRepository + EventRepository,
     T: Store,
 {
     let books = from.list_books()?;
     let members = from.list_members()?;
     let loans = from.list_loans()?;
+    // Newest first from the store; added back oldest first, so the copy
+    // keeps the order things happened in.
+    let mut events = from.list_events(usize::MAX)?;
+    events.reverse();
     let copied = Copied {
         books: books.len(),
         members: members.len(),
         loans: loans.len(),
+        events: events.len(),
     };
 
     to.transaction(|to| {
         let empty = to.list_books()?.is_empty()
             && to.list_members()?.is_empty()
-            && to.list_loans()?.is_empty();
+            && to.list_loans()?.is_empty()
+            && to.list_events(1)?.is_empty();
         if !empty {
             return Err(LibrisError::Storage(
                 "the target already holds a library; copy only into an empty one".into(),
@@ -54,6 +63,9 @@ where
         for loan in loans {
             to.add_loan(loan)?;
         }
+        for event in events {
+            to.add_event(event)?;
+        }
         Ok(copied)
     })
 }
@@ -64,6 +76,7 @@ mod tests {
 
     use super::*;
     use crate::domain::book::{Book, BookId};
+    use crate::domain::event::{Action, Actor, Event, Origin};
     use crate::domain::loan::{Loan, LoanId};
     use crate::domain::member::{Member, MemberId};
     use crate::repository::in_memory::InMemoryStore;
@@ -104,17 +117,24 @@ mod tests {
         store
             .add_loan(Loan::new(LoanId(2), BookId(1), MemberId(1), date(4), date(18)).unwrap())
             .unwrap();
+        for (at, action) in [(1, Action::BookAdded), (2, Action::BookLent)] {
+            let origin = Origin::new(Actor::CommandLine, at);
+            store
+                .add_event(Event::new(&origin, action, "book 1 \"Dune\""))
+                .unwrap();
+        }
         store
     }
 
     fn same_library<A, B>(a: &A, b: &B) -> bool
     where
-        A: BookRepository + MemberRepository + LoanRepository,
-        B: BookRepository + MemberRepository + LoanRepository,
+        A: BookRepository + MemberRepository + LoanRepository + EventRepository,
+        B: BookRepository + MemberRepository + LoanRepository + EventRepository,
     {
         a.list_books() == b.list_books()
             && a.list_members() == b.list_members()
             && a.list_loans() == b.list_loans()
+            && a.list_events(usize::MAX) == b.list_events(usize::MAX)
     }
 
     #[test]
@@ -129,7 +149,8 @@ mod tests {
             Copied {
                 books: 2,
                 members: 1,
-                loans: 2
+                loans: 2,
+                events: 2
             }
         );
 

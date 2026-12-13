@@ -1,6 +1,7 @@
 use chrono::NaiveDate;
 use libris::LibrisError;
 use libris::domain::book::{Book, BookId};
+use libris::domain::event::Origin;
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
 use libris::repository::Store;
@@ -12,10 +13,12 @@ use super::Command;
 ///
 /// It returns the text instead of printing it, so tests can check it
 /// and `main` decides where it goes. `today` is passed in because the
-/// CLI is the layer that reads the clock; the service never does.
+/// CLI is the layer that reads the clock; the service never does. `origin`
+/// says who makes any change (the audit log records it).
 pub fn execute<S>(
     service: &mut LibraryService<S>,
     command: Command,
+    origin: &Origin,
     today: NaiveDate,
 ) -> Result<String, LibrisError>
 where
@@ -37,7 +40,7 @@ where
                 .pages(pages)
                 .build()?;
             let message = format!("added {book}");
-            service.add_book(book)?;
+            service.add_book(origin, book)?;
             Ok(message)
         }
         Command::ListBooks => Ok(book_lines(&service.list_books()?, "no books")),
@@ -45,25 +48,25 @@ where
             Ok(book_lines(&service.find_books(&text)?, "no matching books"))
         }
         Command::RemoveBook { id } => {
-            let book = service.remove_book(BookId(id))?;
+            let book = service.remove_book(origin, BookId(id))?;
             Ok(format!("removed {book}"))
         }
         Command::MarkLost { id } => {
-            service.mark_book_lost(BookId(id))?;
+            service.mark_book_lost(origin, BookId(id))?;
             book_with_status(service, id)
         }
         Command::MarkDamaged { id } => {
-            service.mark_book_damaged(BookId(id))?;
+            service.mark_book_damaged(origin, BookId(id))?;
             book_with_status(service, id)
         }
         Command::Repair { id } => {
-            service.repair_book(BookId(id))?;
+            service.repair_book(origin, BookId(id))?;
             book_with_status(service, id)
         }
         Command::AddMember { id, name, email } => {
             let member = Member::new(MemberId(id), name, email)?;
             let message = format!("added {member}");
-            service.add_member(member)?;
+            service.add_member(origin, member)?;
             Ok(message)
         }
         Command::ListMembers => {
@@ -75,12 +78,41 @@ where
             Ok(lines.join("\n"))
         }
         Command::Lend { book, member, date } => {
-            let loan_id =
-                service.lend_book(BookId(book), MemberId(member), date.unwrap_or(today))?;
+            let loan_id = service.lend_book(
+                origin,
+                BookId(book),
+                MemberId(member),
+                date.unwrap_or(today),
+            )?;
             let due = service.get_loan(loan_id)?.due_date();
             Ok(format!(
                 "loan {loan_id}: book {book} lent to member {member}, due {due}"
             ))
+        }
+        Command::Activity { limit } => {
+            let events = service.recent_events(limit)?;
+            if events.is_empty() {
+                return Ok("no activity yet".to_string());
+            }
+            let lines: Vec<String> = events
+                .iter()
+                .map(|e| {
+                    let when = chrono::DateTime::from_timestamp(e.at(), 0)
+                        .map(|t| {
+                            t.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "{when}  {}  {}  {}",
+                        e.actor(),
+                        e.action().as_str(),
+                        e.subject()
+                    )
+                })
+                .collect();
+            Ok(lines.join("\n"))
         }
         Command::Overdue { date } => {
             let overdue = service.overdue_loans(date.unwrap_or(today))?;
@@ -103,7 +135,7 @@ where
             Ok(lines.join("\n"))
         }
         Command::Return { loan, date } => {
-            service.return_book(LoanId(loan), date.unwrap_or(today))?;
+            service.return_book(origin, LoanId(loan), date.unwrap_or(today))?;
             Ok(format!("loan {loan} returned"))
         }
     }
@@ -133,6 +165,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libris::domain::event::Actor;
     use libris::repository::in_memory::InMemoryStore;
 
     type TestService = LibraryService<InMemoryStore>;
@@ -169,7 +202,12 @@ mod tests {
     }
 
     fn run(s: &mut TestService, command: Command) -> Result<String, LibrisError> {
-        execute(s, command, today())
+        execute(
+            s,
+            command,
+            &Origin::new(Actor::CommandLine, 1_800_000_000),
+            today(),
+        )
     }
 
     /// A service with book 1 and member 1 already added.

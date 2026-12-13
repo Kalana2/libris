@@ -71,3 +71,22 @@ export interface NewLoan {
   member_id: number
   date?: string
 }
+
+/** `Me` in `src/web/auth.rs`: who is signed in. */
+export interface Me {
+  username: string
+}
+
+/** Body of `POST /api/login`. */
+export interface Credentials {
+  username: string
+  password: string
+}
+
+/** `EventDto`: one line of the audit log. `at` is UTC, such as "2026-12-12T09:30:00Z". */
+export interface LibraryEvent {
+  at: string
+  actor: string
+  action: string
+  subject: string
+}

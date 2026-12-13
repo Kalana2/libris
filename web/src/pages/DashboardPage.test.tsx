@@ -103,4 +103,40 @@ describe('Dashboard', () => {
     expect(await screen.findByText(/every loan is on time/)).toBeInTheDocument()
     expect(screen.getByText('Nothing is overdue.')).toBeInTheDocument()
   })
+
+  it('shows recent activity: who did what, newest first', async () => {
+    const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString()
+    mockApi({
+      ...library,
+      '/events?limit=8': [
+        {
+          at: minutesAgo(5),
+          actor: 'alice',
+          action: 'book.lent',
+          subject: 'book 1 "Dune" to member 1 "Alice Perera" (loan 1)',
+        },
+        {
+          at: minutesAgo(120),
+          actor: 'alice (token "script")',
+          action: 'book.damaged',
+          subject: 'book 3 "Sapiens"',
+        },
+      ],
+    })
+    renderApp('/')
+    const activity = screen.getByRole('region', { name: 'Recent activity' })
+    const items = await within(activity).findAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent('alice lent book 1 "Dune" to member 1 "Alice Perera" (loan 1)')
+    expect(items[0]).toHaveTextContent('5 min ago')
+    expect(items[1]).toHaveTextContent('alice (token "script") marked damaged book 3 "Sapiens"')
+    expect(items[1]).toHaveTextContent('2 h ago')
+  })
+
+  it('says so when nothing has changed yet', async () => {
+    mockApi(library)
+    renderApp('/')
+    const activity = screen.getByRole('region', { name: 'Recent activity' })
+    expect(await within(activity).findByText('No changes yet.')).toBeInTheDocument()
+  })
 })

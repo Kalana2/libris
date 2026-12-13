@@ -1,0 +1,6 @@
+# LaTeX build output (the PDF is built with: pdflatex libris-guide.tex, twice)
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz

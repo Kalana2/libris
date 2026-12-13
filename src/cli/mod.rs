@@ -46,8 +46,62 @@ pub enum TopCommand {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Manage the librarian accounts that may sign in
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+    /// Manage API tokens, for scripts and AI agents that call the HTTP API
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
     #[command(flatten)]
     Library(Command),
+}
+
+/// `libris token ...`: API tokens.
+#[derive(Debug, Subcommand)]
+pub enum TokenCommand {
+    /// Create a token and print it. It is shown only this once.
+    Create {
+        /// The account the token acts for
+        #[arg(long)]
+        user: String,
+        /// A name to tell your tokens apart, such as "backup-script"
+        #[arg(long)]
+        name: String,
+        /// The token may only read, never change anything
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// List the tokens (their names, never the tokens themselves)
+    List,
+    /// Revoke a token: it stops working at once
+    Revoke {
+        #[arg(long)]
+        user: String,
+        #[arg(long)]
+        name: String,
+    },
+}
+
+/// `libris user ...`: librarian accounts.
+#[derive(Debug, Subcommand)]
+pub enum UserCommand {
+    /// Create an account. Asks for the password twice, without showing it.
+    Add {
+        /// Sign-in name: 3 to 32 of a-z, 0-9, '.', '_', '-', starting with a letter
+        name: String,
+        /// Read the password from the first line of standard input instead
+        /// of asking (for scripts). Never put a password in the command line.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// List the accounts
+    List,
+    /// Delete an account
+    Remove { name: String },
 }
 
 /// Everything the CLI can do with the library.
@@ -122,6 +176,12 @@ pub enum Command {
         #[arg(long)]
         date: Option<NaiveDate>,
     },
+    /// Show the audit log: who changed what, and when, newest first
+    Activity {
+        /// How many changes to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Return a loaned book
     Return {
         /// ID of the loan
@@ -146,8 +206,66 @@ mod tests {
             TopCommand::Serve { .. }
             | TopCommand::Mcp
             | TopCommand::Import { .. }
-            | TopCommand::Export { .. } => panic!("expected a library command"),
+            | TopCommand::Export { .. }
+            | TopCommand::User { .. }
+            | TopCommand::Token { .. } => panic!("expected a library command"),
         }
+    }
+
+    #[test]
+    fn parses_user_commands() {
+        let cli = Cli::try_parse_from(["libris", "user", "add", "alice"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::User { command: UserCommand::Add { name, password_stdin: false } }
+                if name == "alice"
+        ));
+        let cli =
+            Cli::try_parse_from(["libris", "user", "add", "bob", "--password-stdin"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::User {
+                command: UserCommand::Add {
+                    password_stdin: true,
+                    ..
+                }
+            }
+        ));
+        let cli = Cli::try_parse_from(["libris", "user", "remove", "bob"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::User { command: UserCommand::Remove { name } } if name == "bob"
+        ));
+        // A password is never a command-line argument.
+        assert!(Cli::try_parse_from(["libris", "user", "add", "bob", "--password", "x"]).is_err());
+    }
+
+    #[test]
+    fn parses_token_commands() {
+        let cli = Cli::try_parse_from([
+            "libris",
+            "token",
+            "create",
+            "--user",
+            "alice",
+            "--name",
+            "ci",
+            "--read-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Token { command: TokenCommand::Create { user, name, read_only: true } }
+                if user == "alice" && name == "ci"
+        ));
+        let cli = Cli::try_parse_from(["libris", "token", "revoke", "--user", "a", "--name", "ci"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Token {
+                command: TokenCommand::Revoke { .. }
+            }
+        ));
     }
 
     #[test]

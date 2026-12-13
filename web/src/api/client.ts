@@ -4,8 +4,11 @@
 import type {
   ApiErrorBody,
   Book,
+  Credentials,
   Health,
+  LibraryEvent,
   Loan,
+  Me,
   Member,
   NewBook,
   NewLoan,
@@ -81,11 +84,15 @@ function query(params: Record<string, string | undefined>): string {
 
 export const api = {
   health: () => request<Health>('GET', '/health'),
+  me: () => request<Me>('GET', '/me'),
+  login: (credentials: Credentials) => request<Me>('POST', '/login', credentials),
+  logout: () => request<void>('POST', '/logout'),
   books: (q?: string) => request<Book[]>('GET', `/books${query({ q })}`),
   book: (id: number) => request<Book>('GET', `/books/${id}`),
   members: () => request<Member[]>('GET', '/members'),
   loans: () => request<Loan[]>('GET', '/loans'),
   overdue: (date?: string) => request<OverdueLoan[]>('GET', `/loans/overdue${query({ date })}`),
+  events: (limit: number) => request<LibraryEvent[]>('GET', `/events${query({ limit: String(limit) })}`),
 
   addBook: (book: NewBook) => request<Book>('POST', '/books', book),
   removeBook: (id: number) => request<void>('DELETE', `/books/${id}`),

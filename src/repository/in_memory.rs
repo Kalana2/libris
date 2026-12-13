@@ -1,10 +1,17 @@
 use std::collections::HashMap;
 
-use super::{BookRepository, LoanRepository, MemberRepository, Store};
+use super::{
+    BookRepository, EventRepository, LoanRepository, MemberRepository, SessionRepository, Store,
+    TokenRepository, UserRepository,
+};
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
+use crate::domain::event::Event;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
+use crate::domain::session::Session;
+use crate::domain::token::ApiToken;
+use crate::domain::user::{User, Username};
 
 /// Keeps books, members and loans in `HashMap`s in memory. Data is lost
 /// when the program exits.
@@ -16,6 +23,11 @@ pub struct InMemoryStore {
     books: HashMap<BookId, Book>,
     members: HashMap<MemberId, Member>,
     loans: HashMap<LoanId, Loan>,
+    users: HashMap<Username, User>,
+    sessions: HashMap<String, Session>,
+    tokens: HashMap<String, ApiToken>,
+    /// Oldest first, in the order they happened.
+    events: Vec<Event>,
 }
 
 impl InMemoryStore {
@@ -136,6 +148,126 @@ impl LoanRepository for InMemoryStore {
         let mut loans: Vec<Loan> = self.loans.values().cloned().collect();
         loans.sort_by_key(|l| l.id().0);
         Ok(loans)
+    }
+}
+
+impl UserRepository for InMemoryStore {
+    fn add_user(&mut self, user: User) -> Result<(), LibrisError> {
+        let name = user.name().clone();
+        if self.users.contains_key(&name) {
+            return Err(LibrisError::DuplicateUser(name));
+        }
+        self.users.insert(name, user);
+        Ok(())
+    }
+
+    fn get_user(&self, name: &Username) -> Result<User, LibrisError> {
+        self.users
+            .get(name)
+            .cloned()
+            .ok_or_else(|| LibrisError::UserNotFound(name.clone()))
+    }
+
+    fn remove_user(&mut self, name: &Username) -> Result<User, LibrisError> {
+        self.users
+            .remove(name)
+            .ok_or_else(|| LibrisError::UserNotFound(name.clone()))
+    }
+
+    fn list_users(&self) -> Result<Vec<User>, LibrisError> {
+        let mut users: Vec<User> = self.users.values().cloned().collect();
+        users.sort_by(|a, b| a.name().cmp(b.name()));
+        Ok(users)
+    }
+}
+
+#[cfg(test)]
+impl InMemoryStore {
+    /// For tests that check no session was left behind.
+    pub(crate) fn sessions_is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+}
+
+impl SessionRepository for InMemoryStore {
+    fn add_session(&mut self, session: Session) -> Result<(), LibrisError> {
+        self.sessions
+            .insert(session.token_hash().to_string(), session);
+        Ok(())
+    }
+
+    fn get_session(&self, token_hash: &str) -> Result<Option<Session>, LibrisError> {
+        Ok(self.sessions.get(token_hash).cloned())
+    }
+
+    fn remove_session(&mut self, token_hash: &str) -> Result<(), LibrisError> {
+        self.sessions.remove(token_hash);
+        Ok(())
+    }
+
+    fn remove_sessions_of(&mut self, user: &Username) -> Result<(), LibrisError> {
+        self.sessions.retain(|_, session| session.user() != user);
+        Ok(())
+    }
+
+    fn remove_expired_sessions(&mut self, now: i64) -> Result<(), LibrisError> {
+        self.sessions.retain(|_, session| !session.is_expired(now));
+        Ok(())
+    }
+}
+
+impl TokenRepository for InMemoryStore {
+    fn add_token(&mut self, token: ApiToken) -> Result<(), LibrisError> {
+        let taken = self
+            .tokens
+            .values()
+            .any(|t| t.user() == token.user() && t.name() == token.name());
+        if taken {
+            return Err(LibrisError::DuplicateToken(
+                token.user().clone(),
+                token.name().to_string(),
+            ));
+        }
+        self.tokens.insert(token.token_hash().to_string(), token);
+        Ok(())
+    }
+
+    fn get_token(&self, token_hash: &str) -> Result<Option<ApiToken>, LibrisError> {
+        Ok(self.tokens.get(token_hash).cloned())
+    }
+
+    fn list_tokens(&self) -> Result<Vec<ApiToken>, LibrisError> {
+        let mut tokens: Vec<ApiToken> = self.tokens.values().cloned().collect();
+        tokens.sort_by(|a, b| (a.user(), a.name()).cmp(&(b.user(), b.name())));
+        Ok(tokens)
+    }
+
+    fn remove_token(&mut self, user: &Username, name: &str) -> Result<ApiToken, LibrisError> {
+        let hash = self
+            .tokens
+            .values()
+            .find(|t| t.user() == user && t.name() == name)
+            .map(|t| t.token_hash().to_string())
+            .ok_or_else(|| LibrisError::TokenNotFound(user.clone(), name.to_string()))?;
+        self.tokens
+            .remove(&hash)
+            .ok_or_else(|| LibrisError::TokenNotFound(user.clone(), name.to_string()))
+    }
+
+    fn remove_tokens_of(&mut self, user: &Username) -> Result<(), LibrisError> {
+        self.tokens.retain(|_, token| token.user() != user);
+        Ok(())
+    }
+}
+
+impl EventRepository for InMemoryStore {
+    fn add_event(&mut self, event: Event) -> Result<(), LibrisError> {
+        self.events.push(event);
+        Ok(())
+    }
+
+    fn list_events(&self, limit: usize) -> Result<Vec<Event>, LibrisError> {
+        Ok(self.events.iter().rev().take(limit).cloned().collect())
     }
 }
 

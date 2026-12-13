@@ -3,11 +3,13 @@
 
 use std::sync::{MutexGuard, PoisonError};
 
+use axum::Extension;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::NaiveDate;
 use libris::domain::book::{Book, BookId};
+use libris::domain::event::{Actor, Origin};
 use libris::domain::loan::LoanId;
 use libris::domain::member::{Member, MemberId};
 use libris::repository::Store;
@@ -16,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::AppState;
-use super::dto::{BookDto, LoanDto, MemberDto, OverdueDto};
+use super::dto::{BookDto, EventDto, LoanDto, MemberDto, OverdueDto};
 use super::error::ApiError;
 use super::extract::{AppJson, AppPath, AppQuery};
 
@@ -30,6 +32,13 @@ where
     S: Store,
 {
     state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Who made this change, and when. The actor is put on the request by the
+/// sign-in middleware (`auth::require_auth`): a write cannot reach a handler
+/// without one, so every change in the audit log names a real person.
+fn origin(actor: Actor) -> Origin {
+    Origin::new(actor, chrono::Utc::now().timestamp())
 }
 
 /// Today's date from the clock, unless the request gives one.
@@ -160,6 +169,7 @@ pub struct NewBook {
 /// `POST /api/books`: 201 with the new book.
 pub async fn add_book<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppJson(new): AppJson<NewBook>,
 ) -> Result<(StatusCode, Json<BookDto>), ApiError>
 where
@@ -174,19 +184,20 @@ where
         .pages(new.pages)
         .build()?;
     let dto = BookDto::from(&book);
-    lock(&state).add_book(book)?;
+    lock(&state).add_book(&origin(actor), book)?;
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
 /// `DELETE /api/books/{id}`: 204 with no body. A book on loan is refused.
 pub async fn remove_book<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppPath(id): AppPath<u32>,
 ) -> Result<StatusCode, ApiError>
 where
     S: Store + Send + 'static,
 {
-    lock(&state).remove_book(BookId(id))?;
+    lock(&state).remove_book(&origin(actor), BookId(id))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -202,6 +213,7 @@ pub struct NewMember {
 /// `POST /api/members`: 201 with the new member.
 pub async fn add_member<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppJson(new): AppJson<NewMember>,
 ) -> Result<(StatusCode, Json<MemberDto>), ApiError>
 where
@@ -209,7 +221,7 @@ where
 {
     let member = Member::new(MemberId(new.id), new.name, new.email)?;
     let dto = MemberDto::from(&member);
-    lock(&state).add_member(member)?;
+    lock(&state).add_member(&origin(actor), member)?;
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
@@ -225,6 +237,7 @@ pub struct NewLoan {
 /// `POST /api/loans`: lends a book, 201 with the new loan.
 pub async fn lend_book<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppJson(new): AppJson<NewLoan>,
 ) -> Result<(StatusCode, Json<LoanDto>), ApiError>
 where
@@ -232,6 +245,7 @@ where
 {
     let mut service = lock(&state);
     let id = service.lend_book(
+        &origin(actor),
         BookId(new.book_id),
         MemberId(new.member_id),
         date_or_today(new.date),
@@ -250,6 +264,7 @@ pub struct ReturnLoan {
 /// `POST /api/loans/{id}/return`: 200 with the closed loan.
 pub async fn return_book<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppPath(id): AppPath<u32>,
     AppJson(body): AppJson<ReturnLoan>,
 ) -> Result<Json<LoanDto>, ApiError>
@@ -257,7 +272,7 @@ where
     S: Store + Send + 'static,
 {
     let mut service = lock(&state);
-    service.return_book(LoanId(id), date_or_today(body.date))?;
+    service.return_book(&origin(actor), LoanId(id), date_or_today(body.date))?;
     let loan = service.get_loan(LoanId(id))?;
     Ok(Json(LoanDto::from(&loan)))
 }
@@ -265,38 +280,60 @@ where
 /// `POST /api/books/{id}/lost`: 200 with the updated book.
 pub async fn mark_lost<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
     S: Store + Send + 'static,
 {
     let mut service = lock(&state);
-    service.mark_book_lost(BookId(id))?;
+    service.mark_book_lost(&origin(actor), BookId(id))?;
     Ok(Json(BookDto::from(&service.get_book(BookId(id))?)))
 }
 
 /// `POST /api/books/{id}/damaged`: 200 with the updated book.
 pub async fn mark_damaged<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
     S: Store + Send + 'static,
 {
     let mut service = lock(&state);
-    service.mark_book_damaged(BookId(id))?;
+    service.mark_book_damaged(&origin(actor), BookId(id))?;
     Ok(Json(BookDto::from(&service.get_book(BookId(id))?)))
 }
 
 /// `POST /api/books/{id}/repair`: 200 with the updated book.
 pub async fn repair<S>(
     State(state): State<AppState<S>>,
+    Extension(actor): Extension<Actor>,
     AppPath(id): AppPath<u32>,
 ) -> Result<Json<BookDto>, ApiError>
 where
     S: Store + Send + 'static,
 {
     let mut service = lock(&state);
-    service.repair_book(BookId(id))?;
+    service.repair_book(&origin(actor), BookId(id))?;
     Ok(Json(BookDto::from(&service.get_book(BookId(id))?)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /api/events`, or `?limit=N`: the audit log, newest first (20 by
+/// default, at most 200).
+pub async fn list_events<S>(
+    State(state): State<AppState<S>>,
+    AppQuery(query): AppQuery<EventQuery>,
+) -> Result<Json<Vec<EventDto>>, ApiError>
+where
+    S: Store + Send + 'static,
+{
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    let events = lock(&state).recent_events(limit)?;
+    Ok(Json(events.iter().map(EventDto::from).collect()))
 }

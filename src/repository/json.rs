@@ -6,10 +6,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::in_memory::InMemoryStore;
-use super::records::{BookRecord, LoanRecord, MemberRecord};
-use super::{BookRepository, LoanRepository, MemberRepository, Store};
+use super::records::{BookRecord, EventRecord, LoanRecord, MemberRecord};
+use super::{BookRepository, EventRepository, LoanRepository, MemberRepository, Store};
 use crate::domain::book::{Book, BookId};
 use crate::domain::error::LibrisError;
+use crate::domain::event::Event;
 use crate::domain::loan::{Loan, LoanId};
 use crate::domain::member::{Member, MemberId};
 
@@ -61,8 +62,8 @@ fn save_records<R: Serialize>(path: &Path, records: &[R]) -> Result<(), LibrisEr
 // Store
 // ---------------------------------------------------------------------------
 
-/// Stores books, members and loans in `books.json`, `members.json` and
-/// `loans.json` inside one directory. Loads every file when opened, keeps
+/// Stores books, members, loans and the audit log in `books.json`,
+/// `members.json`, `loans.json` and `events.json` inside one directory. Loads every file when opened, keeps
 /// the data in an `InMemoryStore`, and rewrites a file after each change.
 ///
 /// Inside a transaction nothing is written: the files are saved once, when
@@ -77,6 +78,7 @@ pub struct JsonStore {
     books_path: PathBuf,
     members_path: PathBuf,
     loans_path: PathBuf,
+    events_path: PathBuf,
     inner: InMemoryStore,
     /// How many transactions are open. Writes are saved only at depth 0.
     depth: u32,
@@ -90,6 +92,7 @@ impl JsonStore {
         let books_path = dir.join("books.json");
         let members_path = dir.join("members.json");
         let loans_path = dir.join("loans.json");
+        let events_path = dir.join("events.json");
 
         let mut inner = InMemoryStore::new();
         for record in load_records::<BookRecord>(&books_path)? {
@@ -101,11 +104,16 @@ impl JsonStore {
         for record in load_records::<LoanRecord>(&loans_path)? {
             inner.add_loan(Loan::try_from(record)?)?;
         }
+        // Oldest first, as they are saved.
+        for record in load_records::<EventRecord>(&events_path)? {
+            inner.add_event(Event::try_from(record)?)?;
+        }
 
         Ok(Self {
             books_path,
             members_path,
             loans_path,
+            events_path,
             inner,
             depth: 0,
         })
@@ -139,6 +147,18 @@ impl JsonStore {
             .map(LoanRecord::from)
             .collect();
         save_records(&self.loans_path, &records)
+    }
+
+    fn save_events(&self) -> Result<(), LibrisError> {
+        // `list_events` is newest first; the file keeps them oldest first.
+        let mut records: Vec<EventRecord> = self
+            .inner
+            .list_events(usize::MAX)?
+            .iter()
+            .map(EventRecord::from)
+            .collect();
+        records.reverse();
+        save_records(&self.events_path, &records)
     }
 
     /// Runs `save` now, unless a transaction is open: then the save waits
@@ -220,6 +240,17 @@ impl LoanRepository for JsonStore {
     }
 }
 
+impl EventRepository for JsonStore {
+    fn add_event(&mut self, event: Event) -> Result<(), LibrisError> {
+        self.inner.add_event(event)?;
+        self.saved(Self::save_events)
+    }
+
+    fn list_events(&self, limit: usize) -> Result<Vec<Event>, LibrisError> {
+        self.inner.list_events(limit)
+    }
+}
+
 impl Store for JsonStore {
     /// Keeps a copy of the data, runs `work` with saving switched off, then
     /// either saves every file (success, outermost transaction) or puts the
@@ -240,6 +271,7 @@ impl Store for JsonStore {
                 .save_books()
                 .and_then(|()| self.save_members())
                 .and_then(|()| self.save_loans())
+                .and_then(|()| self.save_events())
                 .map(|()| value),
             Err(e) => Err(e),
         };

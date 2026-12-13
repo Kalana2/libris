@@ -110,7 +110,11 @@ impl IntoResponse for ApiError {
 fn status(error: &LibrisError) -> StatusCode {
     use LibrisError as E;
     match error {
-        E::BookNotFound(_) | E::MemberNotFound(_) | E::LoanNotFound(_) => StatusCode::NOT_FOUND,
+        E::BookNotFound(_)
+        | E::MemberNotFound(_)
+        | E::LoanNotFound(_)
+        | E::UserNotFound(_)
+        | E::TokenNotFound(..) => StatusCode::NOT_FOUND,
 
         E::DuplicateBook(_)
         | E::DuplicateMember(_)
@@ -121,7 +125,9 @@ fn status(error: &LibrisError) -> StatusCode {
         | E::BookDamaged
         | E::BookNotDamaged
         | E::LoanAlreadyReturned
-        | E::BookStillBorrowed(_) => StatusCode::CONFLICT,
+        | E::BookStillBorrowed(_)
+        | E::DuplicateUser(_)
+        | E::DuplicateToken(..) => StatusCode::CONFLICT,
 
         E::EmptyName
         | E::NameTooLong
@@ -130,7 +136,16 @@ fn status(error: &LibrisError) -> StatusCode {
         | E::InvalidPages
         | E::DueBeforeLoan
         | E::ReturnBeforeLoan
-        | E::DateOutOfRange => StatusCode::UNPROCESSABLE_ENTITY,
+        | E::DateOutOfRange
+        | E::InvalidUsername
+        | E::PasswordTooShort
+        | E::PasswordTooLong
+        | E::InvalidTokenName => StatusCode::UNPROCESSABLE_ENTITY,
+
+        // Signed in, but this credential may not do that.
+        E::ReadOnlyToken => StatusCode::FORBIDDEN,
+
+        E::InvalidCredentials | E::Unauthenticated => StatusCode::UNAUTHORIZED,
 
         E::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -160,6 +175,17 @@ fn code(error: &LibrisError) -> &'static str {
         E::LoanNotFound(_) => "loan_not_found",
         E::BookStillBorrowed(_) => "book_still_borrowed",
         E::DateOutOfRange => "date_out_of_range",
+        E::InvalidUsername => "invalid_username",
+        E::PasswordTooShort => "password_too_short",
+        E::PasswordTooLong => "password_too_long",
+        E::UserNotFound(_) => "user_not_found",
+        E::DuplicateUser(_) => "duplicate_user",
+        E::InvalidCredentials => "invalid_credentials",
+        E::Unauthenticated => "unauthenticated",
+        E::InvalidTokenName => "invalid_token_name",
+        E::DuplicateToken(..) => "duplicate_token",
+        E::TokenNotFound(..) => "token_not_found",
+        E::ReadOnlyToken => "token_read_only",
         E::Storage(_) => "storage_error",
         E::MissingField(_) => "missing_field",
         E::InvalidPages => "invalid_pages",
@@ -173,6 +199,7 @@ mod tests {
     use libris::domain::book::BookId;
     use libris::domain::loan::LoanId;
     use libris::domain::member::MemberId;
+    use libris::domain::user::Username;
     use serde_json::Value;
     use std::collections::HashSet;
 
@@ -217,6 +244,7 @@ mod tests {
 
     #[test]
     fn every_error_has_its_own_code() {
+        let alice = Username::new("alice").unwrap();
         let all = [
             LibrisError::BookAlreadyBorrowed,
             LibrisError::BookNotBorrowed,
@@ -237,6 +265,17 @@ mod tests {
             LibrisError::LoanNotFound(LoanId(1)),
             LibrisError::BookStillBorrowed(BookId(1)),
             LibrisError::DateOutOfRange,
+            LibrisError::InvalidUsername,
+            LibrisError::PasswordTooShort,
+            LibrisError::PasswordTooLong,
+            LibrisError::UserNotFound(alice.clone()),
+            LibrisError::DuplicateUser(alice.clone()),
+            LibrisError::InvalidCredentials,
+            LibrisError::Unauthenticated,
+            LibrisError::InvalidTokenName,
+            LibrisError::DuplicateToken(alice.clone(), "x".into()),
+            LibrisError::TokenNotFound(alice, "x".into()),
+            LibrisError::ReadOnlyToken,
             LibrisError::Storage(String::new()),
             LibrisError::MissingField("title"),
             LibrisError::InvalidPages,
